@@ -2,12 +2,13 @@ package sapi
 
 import (
 	"fmt"
-	"regexp"
+	"strings"
+	"unicode"
+	"unicode/utf16"
+	"unicode/utf8"
 )
 
 const maxSignedURL = 4000
-
-var plainHTTPSURL = regexp.MustCompile(`^https://[^\s\\]+$`)
 
 // SignedURL is a presigned storage URL. It is a credential: printing it,
 // formatting it, logging it or marshalling it to JSON or text gives
@@ -30,10 +31,22 @@ func (u SignedURL) Format(f fmt.State, _ rune) { _, _ = f.Write([]byte("[redacte
 // MarshalText returns "[redacted]" (also used by encoding/json).
 func (u SignedURL) MarshalText() ([]byte, error) { return []byte("[redacted]"), nil }
 
-// parseSignedURL accepts a plain https URL of sane length.
+// parseSignedURL accepts a plain https URL: no white space (Unicode white
+// space and U+FEFF included), no control characters, no backslash, valid
+// UTF-8 and at most 4000 UTF-16 units.
 func parseSignedURL(v any) (SignedURL, bool) {
 	s, ok := v.(string)
-	if !ok || len(s) > maxSignedURL || !plainHTTPSURL.MatchString(s) {
+	if !ok || !strings.HasPrefix(s, "https://") || len(s) == len("https://") || !utf8.ValidString(s) {
+		return "", false
+	}
+	units := 0
+	for _, r := range s {
+		if unicode.IsSpace(r) || unicode.IsControl(r) || r == '\uFEFF' || r == '\\' {
+			return "", false
+		}
+		units += utf16.RuneLen(r)
+	}
+	if units > maxSignedURL {
 		return "", false
 	}
 	return SignedURL(s), true

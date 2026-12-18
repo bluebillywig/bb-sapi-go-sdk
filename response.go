@@ -1,8 +1,11 @@
 package sapi
 
 import (
+	"fmt"
+	"io"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 )
 
@@ -87,8 +90,22 @@ func (r *Response) QueryParam(name string) (string, bool) {
 }
 
 // String is a short description without URL, headers or body.
-func (r *Response) String() string {
-	return "sapi.Response{" + r.Method + " " + http.StatusText(r.StatusCode) + "}"
+func (r Response) String() string {
+	return "sapi.Response{" + r.Method + " " + strconv.Itoa(r.StatusCode) + "}"
+}
+
+// GoString is the same as String.
+func (r Response) GoString() string { return r.String() }
+
+// Format writes String for every verb, so no verb shows URL, headers or body.
+func (r Response) Format(f fmt.State, _ rune) { _, _ = io.WriteString(f, r.String()) }
+
+// MarshalJSON gives the method and the status code only.
+func (r Response) MarshalJSON() ([]byte, error) {
+	return EncodeJSON(struct {
+		Method     string `json:"method"`
+		StatusCode int    `json:"status_code"`
+	}{r.Method, r.StatusCode})
 }
 
 // AllOK reports whether every response is 2xx.

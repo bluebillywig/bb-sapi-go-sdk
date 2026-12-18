@@ -5,6 +5,8 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"errors"
+	"fmt"
+	"io"
 	"net"
 	"strconv"
 	"syscall"
@@ -69,7 +71,7 @@ type HTTPError struct {
 }
 
 // Error returns "sapi: HTTP <code> <reason>".
-func (e *HTTPError) Error() string {
+func (e HTTPError) Error() string {
 	s := "sapi: HTTP " + strconv.Itoa(e.StatusCode)
 	if e.Status != "" {
 		s += " " + e.Status
@@ -77,11 +79,26 @@ func (e *HTTPError) Error() string {
 	return s
 }
 
+// GoString returns the same text as Error, so %#v shows no body.
+func (e HTTPError) GoString() string { return e.Error() }
+
+// Format writes the Error text for every verb, so no verb shows the body.
+func (e HTTPError) Format(f fmt.State, _ rune) { _, _ = io.WriteString(f, e.Error()) }
+
+// MarshalJSON leaves the body out.
+func (e HTTPError) MarshalJSON() ([]byte, error) {
+	return EncodeJSON(struct {
+		StatusCode int    `json:"status_code"`
+		Status     string `json:"status"`
+		Category   string `json:"category"`
+	}{e.StatusCode, e.Status, e.Category.String()})
+}
+
 // IsClientError reports a 4xx status.
-func (e *HTTPError) IsClientError() bool { return e.Category == CategoryClientError }
+func (e HTTPError) IsClientError() bool { return e.Category == CategoryClientError }
 
 // IsServerError reports a 5xx status.
-func (e *HTTPError) IsServerError() bool { return e.Category == CategoryServerError }
+func (e HTTPError) IsServerError() bool { return e.Category == CategoryServerError }
 
 // ConnectionError is a request that got no response: network failure,
 // timeout or cancellation. Its text is a fixed description and never carries

@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"maps"
 	"net/http"
 	"net/url"
 	"strings"
@@ -17,6 +18,9 @@ const (
 	defaultMaxBodyBytes = 64 << 20
 	maxRedirects        = 10
 )
+
+// ErrNilContext is returned when a nil context is passed.
+var ErrNilContext = errors.New("sapi: nil context")
 
 // ErrInvalidURL is returned for a request target that cannot be parsed. The
 // target itself is not part of the error, because it can be a presigned URL.
@@ -55,6 +59,8 @@ type RequestOptions struct {
 	SkipAuth bool
 	// Timeout overrides Options.Timeout; negative disables it.
 	Timeout time.Duration
+	// NoRedirect returns a 3xx response as it is instead of following it.
+	NoRedirect bool
 }
 
 // Client talks to one publication's SAPI. It is safe for concurrent use.
@@ -69,6 +75,7 @@ type Client struct {
 
 	pubMu   sync.Mutex
 	pubData map[string]any
+	pubWait chan struct{}
 }
 
 // New returns a Client for publication using auth.
@@ -95,9 +102,13 @@ func New(publication string, auth Authenticator, opts Options) *Client {
 	}
 	orig := hc.CheckRedirect
 	hc.CheckRedirect = func(req *http.Request, via []*http.Request) error {
-		if origin(req.URL.String()) != origin(via[0].URL.String()) {
-			stripAuth(req.Header)
+		// Redirects are followed only inside the SAPI origin: neither a
+		// request that started elsewhere (a presigned storage URL) nor one
+		// that points elsewhere is followed; the 3xx response is returned.
+		if c.baseOrigin == "" || origin(via[0].URL.String()) != c.baseOrigin || origin(req.URL.String()) != c.baseOrigin {
+			return http.ErrUseLastResponse
 		}
+		req.Header.Del("Referer")
 		if orig != nil {
 			return orig(req, via)
 		}
@@ -151,6 +162,9 @@ func (c *Client) resolve(path string, query map[string]string) (string, bool, er
 // *ConnectionError for transport failures (never with the URL in the text),
 // ErrInvalidURL, ErrBodyTooLarge or an encoding error for the JSON body.
 func (c *Client) Do(ctx context.Context, method, path string, opts *RequestOptions) (*Response, error) {
+	if ctx == nil {
+		return nil, ErrNilContext
+	}
 	if opts == nil {
 		opts = &RequestOptions{}
 	}
@@ -196,13 +210,19 @@ func (c *Client) Do(ctx context.Context, method, path string, opts *RequestOptio
 		}
 	}
 	for k, v := range opts.Headers {
-		req.Header.Set(k, v)
+		setHeader(req.Header, k, v)
 	}
 	if contentType != "" {
-		req.Header.Set("Content-Type", contentType)
+		setHeader(req.Header, "Content-Type", contentType)
 	}
 
-	resp, err := c.http.Do(req)
+	hc := c.http
+	if opts.NoRedirect {
+		cp := *hc
+		cp.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+		hc = &cp
+	}
+	resp, err := hc.Do(req)
 	if err != nil {
 		// err is a *url.Error whose text holds the URL: it is dropped here.
 		return nil, connectionError(err, ctx.Err())
@@ -230,13 +250,49 @@ func (c *Client) Do(ctx context.Context, method, path string, opts *RequestOptio
 	}, nil
 }
 
-// PublicationData reads /sapi/publication once and caches a successful answer.
+// PublicationData reads /sapi/publication once and caches a successful
+// answer; the caller gets its own copy of the top-level map. The lock is not
+// held during the request: concurrent callers wait for the one in flight and
+// give up when their own ctx ends.
 func (c *Client) PublicationData(ctx context.Context) (map[string]any, error) {
-	c.pubMu.Lock()
-	defer c.pubMu.Unlock()
-	if c.pubData != nil {
-		return c.pubData, nil
+	if ctx == nil {
+		return nil, ErrNilContext
 	}
+	for {
+		c.pubMu.Lock()
+		if c.pubData != nil {
+			m := maps.Clone(c.pubData)
+			c.pubMu.Unlock()
+			return m, nil
+		}
+		if c.pubWait == nil {
+			done := make(chan struct{})
+			c.pubWait = done
+			c.pubMu.Unlock()
+			m, err := c.fetchPublication(ctx)
+			c.pubMu.Lock()
+			if err == nil {
+				c.pubData = m
+			}
+			c.pubWait = nil
+			c.pubMu.Unlock()
+			close(done)
+			if err != nil {
+				return nil, err
+			}
+			return maps.Clone(m), nil
+		}
+		wait := c.pubWait
+		c.pubMu.Unlock()
+		select {
+		case <-wait:
+		case <-ctx.Done():
+			return nil, connectionError(ctx.Err(), ctx.Err())
+		}
+	}
+}
+
+func (c *Client) fetchPublication(ctx context.Context) (map[string]any, error) {
 	resp, err := c.Do(ctx, http.MethodGet, "/sapi/publication", nil)
 	if err != nil {
 		return nil, err
@@ -251,7 +307,6 @@ func (c *Client) PublicationData(ctx context.Context) (map[string]any, error) {
 	if m == nil {
 		return nil, ErrInvalidResponse
 	}
-	c.pubData = m
 	return m, nil
 }
 
@@ -282,10 +337,13 @@ func origin(s string) string {
 	return scheme + "://" + strings.ToLower(u.Hostname()) + ":" + port
 }
 
-func stripAuth(h http.Header) {
-	for k := range h {
-		if strings.EqualFold(k, RPCTokenHeader) || strings.EqualFold(k, "Authorization") {
-			delete(h, k)
+// setHeader sets a header after deleting every existing one of the same name
+// in any letter case, so an override replaces the auth header.
+func setHeader(h http.Header, k, v string) {
+	for existing := range h {
+		if strings.EqualFold(existing, k) {
+			delete(h, existing)
 		}
 	}
+	h.Set(k, v)
 }

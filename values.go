@@ -16,22 +16,36 @@ func escapeComponent(s string) string {
 }
 
 // wholeNumber reads an integer from a decoded JSON value: a json.Number, a
-// float64 or a numeric string, as SAPI sends them.
+// float64 or a numeric string, as SAPI sends them. Integer-valued forms such
+// as 5242880.0 or 5e6 are accepted; fractions and values beyond 2^53 are not.
 func wholeNumber(v any) (int64, bool) {
 	switch n := v.(type) {
 	case json.Number:
-		i, err := n.Int64()
-		return i, err == nil
+		return wholeFromText(string(n))
 	case float64:
-		if n != math.Trunc(n) || math.Abs(n) > 1<<53 {
-			return 0, false
-		}
-		return int64(n), true
+		return wholeFromFloat(n)
 	case string:
-		i, err := strconv.ParseInt(strings.TrimSpace(n), 10, 64)
-		return i, err == nil
+		return wholeFromText(strings.TrimSpace(n))
 	}
 	return 0, false
+}
+
+func wholeFromText(s string) (int64, bool) {
+	if i, err := strconv.ParseInt(s, 10, 64); err == nil {
+		return i, true
+	}
+	f, err := strconv.ParseFloat(s, 64)
+	if err != nil {
+		return 0, false
+	}
+	return wholeFromFloat(f)
+}
+
+func wholeFromFloat(f float64) (int64, bool) {
+	if math.IsNaN(f) || math.IsInf(f, 0) || f != math.Trunc(f) || math.Abs(f) > 1<<53 {
+		return 0, false
+	}
+	return int64(f), true
 }
 
 // nonEmptyString returns v when it is a non-empty string.
