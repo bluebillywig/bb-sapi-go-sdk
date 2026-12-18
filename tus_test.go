@@ -1,0 +1,262 @@
+package sapi
+
+import (
+	"context"
+	"encoding/base64"
+	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+)
+
+func tusServer(t *testing.T, status int, reply string) (*Client, *[]seen) {
+	t.Helper()
+	srv, got := recorder(t, status, reply)
+	return New("pub", fixedAuth{}, Options{BaseURI: srv.URL}), got
+}
+
+func TestEverySessionCallCarriesTusResumable(t *testing.T) {
+	calls := []struct {
+		name string
+		do   func(c *Client) error
+		meth string
+		path string
+	}{
+		{"start", func(c *Client) error {
+			_, err := c.StartTusUpload(context.Background(), TusStartParams{ClipID: "1", Filename: "a", Filetype: "b", Size: 1})
+			return err
+		}, "POST", "/sapi/tus"},
+		{"sign", func(c *Client) error { _, err := c.SignTusPart(context.Background(), "u1", 2); return err }, "GET", "/sapi/tus/u1/sign/2"},
+		{"complete", func(c *Client) error {
+			_, err := c.CompleteTusUpload(context.Background(), "u1", []TusPart{{1, "e"}})
+			return err
+		}, "POST", "/sapi/tus/u1/complete"},
+		{"abort", func(c *Client) error { _, err := c.AbortTusUpload(context.Background(), "u1"); return err }, "DELETE", "/sapi/tus/u1"},
+	}
+	for _, tt := range calls {
+		t.Run(tt.name, func(t *testing.T) {
+			// A 418 makes every call return an error after sending; the request is what we check.
+			c, got := tusServer(t, 418, `{}`)
+			_ = tt.do(c)
+			if len(*got) != 1 {
+				t.Fatalf("%d requests", len(*got))
+			}
+			g := (*got)[0]
+			if g.method != tt.meth || g.path != tt.path || g.header.Get("Tus-Resumable") != "1.0.0" {
+				t.Fatalf("%+v", g)
+			}
+		})
+	}
+}
+
+func TestStartTusUpload(t *testing.T) {
+	good := `{"tusUploadId":"abc.DEF-1","s3":{"partSize":"5242880","presignedUrls":[{"partNumber":1,"url":"https://s3.example/k?sig=1"},{"partNumber":"2","url":"https://s3.example/k?sig=2"}]}}`
+	tests := []struct {
+		name    string
+		status  int
+		body    string
+		wantErr string // "" ok, "invalid", "http"
+		parts   int
+	}{
+		{"ok", 200, good, "", 2},
+		{"created", 201, good, "", 2},
+		{"no urls yet", 200, `{"tusUploadId":"u","s3":{"partSize":10}}`, "", 0},
+		{"bad id chars", 200, strings.Replace(good, "abc.DEF-1", "a/b", 1), "invalid", 0},
+		{"missing id", 200, `{"s3":{"partSize":10}}`, "invalid", 0},
+		{"no s3", 200, `{"tusUploadId":"u"}`, "invalid", 0},
+		{"part size zero", 200, `{"tusUploadId":"u","s3":{"partSize":0}}`, "invalid", 0},
+		{"part size fraction", 200, `{"tusUploadId":"u","s3":{"partSize":1.5}}`, "invalid", 0},
+		{"http url refused", 200, `{"tusUploadId":"u","s3":{"partSize":1,"presignedUrls":[{"partNumber":1,"url":"http://s3.example/k"}]}}`, "invalid", 0},
+		{"url with space", 200, `{"tusUploadId":"u","s3":{"partSize":1,"presignedUrls":[{"partNumber":1,"url":"https://s3.example/a b"}]}}`, "invalid", 0},
+		{"part number 0", 200, `{"tusUploadId":"u","s3":{"partSize":1,"presignedUrls":[{"partNumber":0,"url":"https://s3.example/k"}]}}`, "invalid", 0},
+		{"not json", 200, `oops`, "invalid", 0},
+		{"412", 412, `{}`, "http", 0},
+		{"500", 500, `{}`, "http", 0},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			c, got := tusServer(t, tt.status, tt.body)
+			sess, err := c.StartTusUpload(context.Background(), TusStartParams{ClipID: "77", Filename: "wïdget.png", Filetype: "image/png", Size: 1234})
+			switch tt.wantErr {
+			case "":
+				if err != nil {
+					t.Fatal(err)
+				}
+				if len(sess.URLs) != tt.parts || sess.UploadID == "" || sess.PartSize < 1 {
+					t.Fatalf("%+v", sess)
+				}
+			case "invalid":
+				if !errors.Is(err, ErrInvalidResponse) {
+					t.Fatalf("err = %v", err)
+				}
+			case "http":
+				var he *HTTPError
+				if !errors.As(err, &he) {
+					t.Fatalf("err = %v", err)
+				}
+			}
+			h := (*got)[0].header
+			if h.Get("Upload-Length") != "1234" {
+				t.Fatalf("Upload-Length %q", h.Get("Upload-Length"))
+			}
+			enc := func(s string) string { return base64.StdEncoding.EncodeToString([]byte(s)) }
+			want := "filename " + enc("wïdget.png") + ",filetype " + enc("image/png") + ",mediaclipId " + enc("77")
+			if h.Get("Upload-Metadata") != want {
+				t.Fatalf("Upload-Metadata %q, want %q", h.Get("Upload-Metadata"), want)
+			}
+		})
+	}
+	if sess, _ := func() (*TusSession, error) {
+		c, _ := tusServer(t, 200, good)
+		return c.StartTusUpload(context.Background(), TusStartParams{ClipID: "1", Filename: "f", Size: 0})
+	}(); sess == nil || sess.URLs[1].PartNumber != 2 || sess.PartSize != 5242880 {
+		t.Fatalf("numeric strings were not read: %+v", sess)
+	}
+}
+
+func TestStartTusUploadArguments(t *testing.T) {
+	c := New("pub", nil, Options{BaseURI: "http://unused.invalid"})
+	for _, p := range []TusStartParams{{Filename: "f"}, {ClipID: "1"}, {ClipID: "1", Filename: "f", Size: -1}} {
+		if _, err := c.StartTusUpload(context.Background(), p); err == nil {
+			t.Errorf("%+v accepted", p)
+		}
+	}
+}
+
+func TestSignTusPart(t *testing.T) {
+	tests := []struct {
+		name   string
+		id     string
+		part   int
+		status int
+		body   string
+		want   string
+		err    bool
+	}{
+		{"ok", "u1", 3, 200, `{"url":"https://s3.example/k?sig=9"}`, "https://s3.example/k?sig=9", false},
+		{"id is escaped", "a=b+c:d@e", 1, 200, `{"url":"https://s3.example/k"}`, "https://s3.example/k", false},
+		{"no url", "u1", 1, 200, `{}`, "", true},
+		{"http url", "u1", 1, 200, `{"url":"http://s3.example/k"}`, "", true},
+		{"404", "u1", 1, 404, `{}`, "", true},
+		{"bad id", "../x", 1, 200, `{}`, "", true},
+		{"bad part", "u1", 0, 200, `{}`, "", true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			c, got := tusServer(t, tt.status, tt.body)
+			u, err := c.SignTusPart(context.Background(), tt.id, tt.part)
+			if (err != nil) != tt.err {
+				t.Fatalf("err = %v", err)
+			}
+			if err == nil && u.Reveal() != tt.want {
+				t.Fatalf("url = %q", u.Reveal())
+			}
+			if tt.name == "id is escaped" && (*got)[0].path != "/sapi/tus/a=b+c:d@e/sign/1" {
+				// The server decodes the escaped path; both forms are the same id.
+				t.Fatalf("path %q", (*got)[0].path)
+			}
+		})
+	}
+}
+
+func TestCompleteTusUpload(t *testing.T) {
+	tests := []struct {
+		status  int
+		want    TusCompleteResult
+		wantErr bool
+	}{
+		{200, TusCompleted, false},
+		{204, TusCompleted, false},
+		{500, TusPartsWrong, false},
+		{404, TusGone, false},
+		{412, "", true},
+		{403, "", true},
+		{503, "", true},
+	}
+	for _, tt := range tests {
+		t.Run(http.StatusText(tt.status), func(t *testing.T) {
+			c, got := tusServer(t, tt.status, `{}`)
+			res, err := c.CompleteTusUpload(context.Background(), "u1", []TusPart{{1, "etag1"}, {2, "etag2"}})
+			if (err != nil) != tt.wantErr || res != tt.want {
+				t.Fatalf("res=%q err=%v", res, err)
+			}
+			if b := (*got)[0].body; b != `{"parts":[{"ETag":"etag1","PartNumber":1},{"ETag":"etag2","PartNumber":2}]}` {
+				t.Fatalf("body %s", b)
+			}
+		})
+	}
+	if _, err := New("p", nil, Options{BaseURI: "http://x.invalid"}).CompleteTusUpload(context.Background(), "bad id", nil); !errors.Is(err, ErrInvalidTusID) {
+		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestAbortTusUpload(t *testing.T) {
+	tests := []struct {
+		status  int
+		want    TusAbortResult
+		wantErr bool
+	}{
+		{200, TusAborted, false}, {204, TusAborted, false}, {404, TusAbortGone, false}, {500, "", true}, {412, "", true},
+	}
+	for _, tt := range tests {
+		t.Run(http.StatusText(tt.status), func(t *testing.T) {
+			c, _ := tusServer(t, tt.status, ``)
+			res, err := c.AbortTusUpload(context.Background(), "u1")
+			if (err != nil) != tt.wantErr || res != tt.want {
+				t.Fatalf("res=%q err=%v", res, err)
+			}
+		})
+	}
+}
+
+func TestTusIDPattern(t *testing.T) {
+	tests := map[string]bool{
+		"abc": true, "A.b_c~d=e+f:g@h-i": true, strings.Repeat("a", 255): true,
+		"": false, strings.Repeat("a", 256): false, "a/b": false, "a b": false, "a?b": false, "a%2fb": false, "ä": false, "a\nb": false,
+	}
+	for id, want := range tests {
+		if got := TusIDPattern.MatchString(id); got != want {
+			t.Errorf("%q: %v, want %v", id, got, want)
+		}
+	}
+}
+
+func TestTusHeadersIsACopy(t *testing.T) {
+	h := TusHeaders()
+	h["Tus-Resumable"] = "changed"
+	if TusHeaders()["Tus-Resumable"] != "1.0.0" {
+		t.Fatal("shared map")
+	}
+}
+
+func TestSignedURLRedactsEverywhere(t *testing.T) {
+	u := SignedURL("https://s3.example/k?sig=SECRET")
+	b, err := EncodeJSON(map[string]any{"u": u})
+	if err != nil || strings.Contains(string(b), "SECRET") {
+		t.Fatalf("%s %v", b, err)
+	}
+	if u.Reveal() != "https://s3.example/k?sig=SECRET" {
+		t.Fatal("reveal")
+	}
+}
+
+func TestPresignedPutDoesNotCarryToken(t *testing.T) {
+	var gotToken, gotCL string
+	s3 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotToken = r.Header.Get("rpctoken")
+		gotCL = r.Header.Get("Content-Length")
+		_, _ = io.Copy(io.Discard, r.Body)
+		w.Header().Set("ETag", `"etag-1"`)
+	}))
+	defer s3.Close()
+	c := New("pub", fixedAuth{}, Options{BaseURI: "http://sapi.invalid"})
+	r, err := c.Do(context.Background(), "PUT", s3.URL+"/k?partNumber=1&sig=x", &RequestOptions{Body: []byte("abcdef"), Timeout: -1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotToken != "" || gotCL != "6" || r.Header("ETag") != `"etag-1"` {
+		t.Fatalf("token=%q cl=%q etag=%q", gotToken, gotCL, r.Header("ETag"))
+	}
+}
