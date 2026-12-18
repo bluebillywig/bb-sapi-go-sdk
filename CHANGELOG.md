@@ -20,7 +20,9 @@ while the major version is 0.
 
 ## v0.1.0
 
-First release (slice S0): `Client.Do`, rpctoken auth, error types that keep
-URLs and bodies out of their text, redacting `Response`, `HTTPError` and
-`SignedURL`, TUS upload sessions and `PutTusPart`, commonclip calls,
-`PublicationData`.
+First release: `Client.Do`, rpctoken auth, error types that keep URLs and
+bodies out of their text, redacting `Response`, `HTTPError` and `SignedURL`,
+TUS upload sessions and `PutTusPart`, commonclip calls, `PublicationData`.
+Exported helpers: `HOTPByCounter`, `HOTPByTime`, `HOTPByTimeWindow`,
+`EncodeJSON`, `DecodeJSON`, `CategoryOf`, `AllOK`, `AssertAllOK`,
+`FailedResponses`.

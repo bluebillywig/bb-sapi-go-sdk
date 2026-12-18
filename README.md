@@ -2,7 +2,8 @@
 
 Go client for the Blue Billywig SAPI, a port of the public
 [bb-sapi-node-sdk](https://github.com/bluebillywig/bb-sapi-node-sdk).
-Standard library only. Status: slice S0 (core), v0.x (the API may change between minor versions); see "Not ported yet".
+Standard library only. Status: v0.x (the API may change between minor
+versions); see "Not ported yet".
 
 ```go
 import sapi "github.com/bluebillywig/bb-sapi-go-sdk"
@@ -16,7 +17,7 @@ if err := resp.AssertOK(); err != nil { /* *sapi.HTTPError */ }
 obj, err := resp.JSONObject() // json.Number for numbers
 ```
 
-## What is in S0
+## What is in this release
 
 - `Client.Do`: requests and responses, per-request timeout, body size cap.
 - rpctoken auth (`NewRPCTokenAuthenticator`, `HOTPByCounter`, `HOTPByTime`):
@@ -51,8 +52,8 @@ obj, err := resp.JSONObject() // json.Number for numbers
 
 ## Not ported yet
 
-See the list in the S0 pull request; the rest of the Node SDK follows after
-bb-mcp's slice S1.
+Only the core is here: requests, auth, errors, TUS uploads, commonclip and
+`PublicationData`. The rest of the Node SDK follows in later releases.
 
 ## Known limitations
 

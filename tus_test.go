@@ -519,7 +519,8 @@ func TestPutTusPartTimeoutAndEmptyURL(t *testing.T) {
 		t.Fatalf("two options: %v", err)
 	}
 	// The handler answers only when the test opens the gate (or the request
-	// is cancelled), and says when a request has arrived. No sleeps.
+	// is cancelled), and says when a request has arrived (only the held call is
+	// waited for). No sleeps for ordering.
 	gate := make(chan struct{})
 	arrived := make(chan struct{}, 8)
 	slow := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -554,13 +555,13 @@ func TestPutTusPartTimeoutAndEmptyURL(t *testing.T) {
 	if _, err := c.PutTusPart(context.Background(), url, []byte("x")); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("configured timeout not used: %v", err)
 	}
-	<-arrived
-	// Override: a short one on a client with a long timeout.
+	// Override: a short one on a client with a long timeout. The calls that
+	// time out may expire before they reach the handler, so nothing waits for
+	// their arrival.
 	c2 := New("pub", fixedAuth{}, Options{BaseURI: "http://sapi.invalid", Timeout: time.Hour})
-	if _, err := c2.PutTusPart(context.Background(), url, []byte("x"), PutTusPartOptions{Timeout: time.Millisecond}); !errors.Is(err, context.DeadlineExceeded) {
+	if _, err := c2.PutTusPart(context.Background(), url, []byte("x"), PutTusPartOptions{Timeout: 50 * time.Millisecond}); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("override: %v", err)
 	}
-	<-arrived
 	open()
 	if r := <-disabled; r.err != nil || r.etag != "late" {
 		t.Fatalf("%q %v", r.etag, r.err)
