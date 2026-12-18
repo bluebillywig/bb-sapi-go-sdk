@@ -54,20 +54,41 @@ obj, err := resp.JSONObject() // json.Number for numbers
 See the list in the S0 pull request; the rest of the Node SDK follows after
 bb-mcp's slice S1.
 
-## S0 follow-ups (not done, for the PO to decide)
+## Known limitations
 
-- CI: there is none and none was added. A workflow would run `go vet ./...`
-  and `go test -race ./...` (plus golangci-lint v2 with `--new-from-rev`).
-  Open points: which runner, `GOPRIVATE=github.com/bluebillywig/*` and a
-  token as CI secret and Docker build secret while the repo is private, and a
-  tagged release (no `replace` directives) before bb-mcp slice S1 pins it.
-- golangci-lint has not been run yet (not installed on the work horse).
+- `Response` keeps the request URL in an unexported field. The standard
+  printers and the redaction methods hide it, but a printer that reads
+  unexported fields through reflection and unsafe (spew style) can show it.
+  Do not feed a `Response` to such a printer.
+- A 3xx answer from a cross-origin request (a presigned URL) is returned as it
+  is, and its `Location` header, which can be presigned, is in `Headers`. The
+  redirect is never followed.
+- `PublicationData` returns a deep copy of maps and slices; numbers are
+  `json.Number`.
+- `PutTusPart` uses the client's timeout unless `PutTusPartOptions.Timeout`
+  says otherwise. The Node SDK disables the timeout for part PUTs; pass a
+  negative value to do the same.
+
+## Using this module from a private repo
+
+While this repository is private, a project that imports it (bb-mcp, from
+slice S1) needs, and this repository itself does not:
+
+- `GOPRIVATE=github.com/bluebillywig/*` so that the Go tool does not ask the
+  public proxy and checksum database for it;
+- a token that can read this repository (for `git` over HTTPS, for example a
+  `~/.netrc` or `url.<base>.insteadOf` entry), as a secret in the consumer's CI
+  and as a build secret (not a build argument) in its Docker build;
+- a tagged release, no `replace` directive.
+
+This repository has no private dependencies, so its own CI
+(`.github/workflows/ci.yaml`) needs no secret.
 
 ## Development
 
 ```sh
 go vet ./... && go test -race ./...
-golangci-lint run   # v2, default: standard
+golangci-lint run   # v2.14, default: standard
 ```
 
 MIT, see `LICENSE`.

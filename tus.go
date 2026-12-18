@@ -5,8 +5,10 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -25,7 +27,13 @@ const TusResumableHeader = "Tus-Resumable"
 // URL path, so only plain URL characters are accepted.
 var TusIDPattern = regexp.MustCompile(`^[A-Za-z0-9._~=+:@-]{1,255}$`)
 
-// ErrInvalidTusID is returned for a session id that does not match TusIDPattern.
+// ValidTusID reports whether id matches TusIDPattern and is not made of dots
+// only ("." and ".." would change the path of the call).
+func ValidTusID(id string) bool {
+	return TusIDPattern.MatchString(id) && strings.Trim(id, ".") != ""
+}
+
+// ErrInvalidTusID is returned for a session id that does not satisfy ValidTusID.
 var ErrInvalidTusID = errors.New("sapi: invalid upload session id")
 
 // TusHeaders returns a new map with the headers every session call carries.
@@ -87,9 +95,17 @@ func (c *Client) tusDo(ctx context.Context, method, path string, opts RequestOpt
 	return c.Do(ctx, method, path, &opts)
 }
 
+// mergeHeaders overlays extra on base. Names are compared case-insensitively
+// and extra wins; when extra has two names that differ only in case, the one
+// that sorts last wins, so the result never depends on map order.
 func mergeHeaders(base, extra map[string]string) map[string]string {
-	for k, v := range extra {
-		base[k] = v
+	for _, k := range slices.Sorted(maps.Keys(extra)) {
+		for existing := range base {
+			if strings.EqualFold(existing, k) {
+				delete(base, existing)
+			}
+		}
+		base[k] = extra[k]
 	}
 	return base
 }
@@ -126,7 +142,7 @@ func (c *Client) StartTusUpload(ctx context.Context, p TusStartParams) (*TusSess
 func parseTusSession(body map[string]any) (*TusSession, bool) {
 	id, _ := body["tusUploadId"].(string)
 	s3, _ := body["s3"].(map[string]any)
-	if id == "" || !TusIDPattern.MatchString(id) || s3 == nil {
+	if !ValidTusID(id) || s3 == nil {
 		return nil, false
 	}
 	partSize, ok := wholeNumber(s3["partSize"])
@@ -163,24 +179,41 @@ func NormalizeETag(raw string) (string, bool) {
 	if len(e) >= 2 && e[0] == '"' && e[len(e)-1] == '"' {
 		e = e[1 : len(e)-1]
 	}
-	if e == "" || len(e) > 128 || strings.ContainsFunc(e, func(r rune) bool { return unicode.IsSpace(r) || r == '"' || r == '\uFEFF' }) {
+	if e == "" || len(e) > 128 || strings.ContainsFunc(e, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) || r == '"' || r == '\uFEFF' }) {
 		return "", false
 	}
 	return e, true
 }
 
-const partPutTimeout = 30 * time.Second
+// PutTusPartOptions are the optional settings of PutTusPart.
+type PutTusPartOptions struct {
+	// Timeout for the whole PUT. Zero uses the client's configured timeout
+	// (Options.Timeout, default 30 s); a negative value disables it. The Node
+	// SDK disables the timeout for part PUTs because their duration scales
+	// with the part size; set a negative value, or a larger one, to do the same.
+	Timeout time.Duration
+}
 
 // PutTusPart sends one part's bytes to its presigned URL (a PUT straight to
 // storage, never carrying the rpctoken, redirects refused) and returns the
 // ETag storage answers with, without quotes. A failure says only what kind it
 // was: an *HTTPError without body, a *ConnectionError, or an error wrapping
 // ErrInvalidResponse when the answer has no usable ETag.
-func (c *Client) PutTusPart(ctx context.Context, url SignedURL, data []byte) (string, error) {
+func (c *Client) PutTusPart(ctx context.Context, url SignedURL, data []byte, opts ...PutTusPartOptions) (string, error) {
+	if ctx == nil {
+		return "", ErrNilContext
+	}
+	if url == "" {
+		return "", ErrInvalidURL
+	}
+	var timeout time.Duration
+	if len(opts) > 0 {
+		timeout = opts[0].Timeout
+	}
 	if data == nil {
 		data = []byte{}
 	}
-	resp, err := c.Do(ctx, http.MethodPut, url.Reveal(), &RequestOptions{Body: data, SkipAuth: true, NoRedirect: true, Timeout: partPutTimeout})
+	resp, err := c.Do(ctx, http.MethodPut, url.Reveal(), &RequestOptions{Body: data, SkipAuth: true, NoRedirect: true, Timeout: timeout})
 	if err != nil {
 		return "", err
 	}
@@ -195,7 +228,7 @@ func (c *Client) PutTusPart(ctx context.Context, url SignedURL, data []byte) (st
 }
 
 func checkTusID(id string) error {
-	if !TusIDPattern.MatchString(id) {
+	if !ValidTusID(id) {
 		return ErrInvalidTusID
 	}
 	return nil

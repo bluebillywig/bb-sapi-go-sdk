@@ -13,3 +13,6 @@ func (e HTTPError) LogValue() slog.Value { return slog.StringValue(e.Error()) }
 
 // LogValue redacts the URL.
 func (u SignedURL) LogValue() slog.Value { return slog.StringValue("[redacted]") }
+
+// LogValue gives the token id only.
+func (a RPCTokenAuthenticator) LogValue() slog.Value { return slog.StringValue(a.String()) }

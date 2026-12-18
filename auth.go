@@ -1,6 +1,8 @@
 package sapi
 
 import (
+	"fmt"
+	"io"
 	"strconv"
 	"time"
 )
@@ -18,18 +20,26 @@ type Authenticator interface {
 
 // RPCTokenAuthenticator signs requests with a time-based rpctoken
 // "<id>-<hex HMAC-SHA1(counter, secret)>", counter = unix seconds / window.
-// Its String and GoString methods never reveal the secret.
+//
+// The shared secret lives only inside a closure, so no printer, reflection or
+// serializer can reach it. Every formatting verb, JSON, text and slog give
+// the id only.
 type RPCTokenAuthenticator struct {
-	tokenID      int64
-	sharedSecret string
-	window       int64
-	now          func() time.Time
+	tokenID int64
+	window  int64
+	now     func() time.Time
+	sign    func(counter uint64) string
 }
 
 // NewRPCTokenAuthenticator returns an authenticator for the token id and
 // shared secret with the default 120 second window.
 func NewRPCTokenAuthenticator(tokenID int64, sharedSecret string) *RPCTokenAuthenticator {
-	return &RPCTokenAuthenticator{tokenID: tokenID, sharedSecret: sharedSecret, window: DefaultTokenWindow, now: time.Now}
+	return &RPCTokenAuthenticator{
+		tokenID: tokenID,
+		window:  DefaultTokenWindow,
+		now:     time.Now,
+		sign:    func(counter uint64) string { return HOTPByCounter(sharedSecret, counter) },
+	}
 }
 
 // WithWindow returns a copy with another window in seconds (minimum 1).
@@ -51,17 +61,30 @@ func (a *RPCTokenAuthenticator) TokenID() int64 { return a.tokenID }
 
 // Authenticate returns the single header {"rpctoken": "<id>-<hex>"}.
 func (a *RPCTokenAuthenticator) Authenticate() map[string]string {
-	token := HOTPByTime(a.sharedSecret, a.window, a.now().Unix())
+	token := a.sign(counterFor(a.window, a.now().Unix()))
 	return map[string]string{RPCTokenHeader: strconv.FormatInt(a.tokenID, 10) + "-" + token}
 }
 
-// String hides the secret.
+// String gives the id only.
 func (a RPCTokenAuthenticator) String() string {
 	return "sapi.RPCTokenAuthenticator{id:" + strconv.FormatInt(a.tokenID, 10) + "}"
 }
 
-// GoString hides the secret.
+// GoString gives the id only.
 func (a RPCTokenAuthenticator) GoString() string { return a.String() }
+
+// Format writes String for every verb (%d, %t, %o, %x and the others too).
+func (a RPCTokenAuthenticator) Format(f fmt.State, _ rune) { _, _ = io.WriteString(f, a.String()) }
+
+// MarshalText gives the id only.
+func (a RPCTokenAuthenticator) MarshalText() ([]byte, error) { return []byte(a.String()), nil }
+
+// MarshalJSON gives the id only.
+func (a RPCTokenAuthenticator) MarshalJSON() ([]byte, error) {
+	return EncodeJSON(struct {
+		TokenID int64 `json:"token_id"`
+	}{a.tokenID})
+}
 
 // NoAuth is an Authenticator that adds nothing (anonymous access).
 type NoAuth struct{}

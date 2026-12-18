@@ -1,0 +1,53 @@
+name: ci
+
+# Same shape as bluebillywig/bb-render-platform's ci.yml (checkout v4,
+# setup-go v5 from go.mod, golangci-lint-action v7 with only-new-issues). No
+# secret is needed: this module has no private dependencies. Runs on pull
+# requests and master pushes only, never on a plain branch push.
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+  push:
+    branches: [master]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  pull-requests: read
+
+jobs:
+  test:
+    # A draft PR skips the job; marking it ready starts it.
+    if: github.event.pull_request.draft != true
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      # go.mod is the one source of truth for the Go version.
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: gofmt
+        run: |
+          set -euo pipefail
+          unformatted="$(gofmt -l .)"
+          if [ -n "$unformatted" ]; then
+            echo "gofmt needs to be run on:"
+            echo "$unformatted"
+            exit 1
+          fi
+      - name: go vet
+        run: go vet ./...
+      # v2.14, as bb-render-platform pins it (v2.13 cannot read go1.27 export data).
+      - name: golangci-lint
+        uses: golangci/golangci-lint-action@v7
+        with:
+          version: v2.14
+          only-new-issues: true
+      - name: go test -race
+        run: go test -race -count=1 ./...

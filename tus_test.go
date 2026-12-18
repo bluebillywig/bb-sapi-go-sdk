@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 )
 
 func tusServer(t *testing.T, status int, reply string) (*Client, *[]seen) {
@@ -215,7 +216,7 @@ func TestAbortTusUpload(t *testing.T) {
 
 func TestTusIDPattern(t *testing.T) {
 	tests := map[string]bool{
-		"abc": true, "A.b_c~d=e+f:g@h-i": true, strings.Repeat("a", 255): true,
+		"abc": true, "a.b": true, ".a": true, "a..": true, "A.b_c~d=e+f:g@h-i": true, strings.Repeat("a", 255): true,
 		"": false, strings.Repeat("a", 256): false, "a/b": false, "a b": false, "a?b": false, "a%2fb": false, "ä": false, "a\nb": false,
 	}
 	for id, want := range tests {
@@ -284,6 +285,9 @@ func TestNormalizeETag(t *testing.T) {
 		{"a\u00a0b", "", false},
 		{"a\ufeffb", "", false},
 		{`a"b`, "", false},
+		{"a\x00b", "", false},
+		{"a\x7fb", "", false},
+		{"a\u0085b", "", false},
 		{`"a"b"`, "", false},
 		{`"abc`, "", false},
 	}
@@ -405,9 +409,22 @@ func TestWholeNumber(t *testing.T) {
 		{json.Number("5E6"), 5000000, true},
 		{json.Number("1.5"), 0, false},
 		{json.Number("9007199254740992"), 9007199254740992, true},
-		{json.Number("9007199254740993"), 9007199254740993, true}, // exact integer text: kept
 		{json.Number("9.1e15"), 0, false},
 		{json.Number("1e400"), 0, false},
+		{json.Number("0x10"), 0, false},
+		{json.Number("0x1p4"), 0, false},
+		{json.Number("1_000"), 0, false},
+		{json.Number("inf"), 0, false},
+		{json.Number("NaN"), 0, false},
+		{json.Number("+5"), 0, false},
+		{json.Number("-5"), -5, true},
+		{json.Number("1.5e1"), 15, true},
+		{json.Number("9007199254740994.0"), 0, false},
+		{json.Number("9007199254740993"), 9007199254740993, true}, // digits only: exact, as documented
+		{json.Number("9223372036854775808"), 0, false},            // beyond int64, and beyond 2^53 as a float
+		{"0x10", 0, false},
+		{"0x1p4", 0, false},
+		{"Inf", 0, false},
 		{json.Number("abc"), 0, false},
 		{5242880.0, 5242880, true},
 		{1.5, 0, false},
@@ -465,5 +482,59 @@ func TestParseSignedURL(t *testing.T) {
 				t.Fatalf("ok = %v, want %v", ok, tt.ok)
 			}
 		})
+	}
+}
+
+func TestDotOnlyTusIDsAreRefusedEverywhere(t *testing.T) {
+	c := New("pub", fixedAuth{}, Options{BaseURI: "http://unused.invalid"})
+	for _, id := range []string{".", "..", "...", "...."} {
+		if ValidTusID(id) {
+			t.Errorf("%q valid", id)
+		}
+		if _, err := c.SignTusPart(context.Background(), id, 1); !errors.Is(err, ErrInvalidTusID) {
+			t.Errorf("sign %q: %v", id, err)
+		}
+		if _, err := c.CompleteTusUpload(context.Background(), id, nil); !errors.Is(err, ErrInvalidTusID) {
+			t.Errorf("complete %q: %v", id, err)
+		}
+		if _, err := c.AbortTusUpload(context.Background(), id); !errors.Is(err, ErrInvalidTusID) {
+			t.Errorf("abort %q: %v", id, err)
+		}
+	}
+	// A session answer carrying such an id is refused too.
+	cc, _ := tusServer(t, 200, `{"tusUploadId":"..","s3":{"partSize":1}}`)
+	if _, err := cc.StartTusUpload(context.Background(), TusStartParams{ClipID: "1", Filename: "f"}); !errors.Is(err, ErrInvalidResponse) {
+		t.Fatalf("start: %v", err)
+	}
+}
+
+func TestPutTusPartTimeoutAndEmptyURL(t *testing.T) {
+	if _, err := New("p", nil, Options{BaseURI: "http://x.invalid"}).PutTusPart(context.Background(), "", []byte("x")); !errors.Is(err, ErrInvalidURL) {
+		t.Fatalf("empty URL: %v", err)
+	}
+	release := make(chan struct{})
+	slow := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-release:
+		case <-time.After(300 * time.Millisecond):
+		}
+		w.Header().Set("ETag", `"late"`)
+	}))
+	defer slow.Close()
+	defer close(release)
+	url := SignedURL(slow.URL + "/k")
+	// Default: the client's configured timeout.
+	c := New("pub", fixedAuth{}, Options{BaseURI: "http://sapi.invalid", Timeout: 30 * time.Millisecond})
+	if _, err := c.PutTusPart(context.Background(), url, []byte("x")); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("configured timeout not used: %v", err)
+	}
+	// Override: a negative value disables it, and a client-wide timeout does not apply.
+	if etag, err := c.PutTusPart(context.Background(), url, []byte("x"), PutTusPartOptions{Timeout: -1}); err != nil || etag != "late" {
+		t.Fatalf("%q %v", etag, err)
+	}
+	// Override: a short one.
+	c2 := New("pub", fixedAuth{}, Options{BaseURI: "http://sapi.invalid", Timeout: time.Hour})
+	if _, err := c2.PutTusPart(context.Background(), url, []byte("x"), PutTusPartOptions{Timeout: 20 * time.Millisecond}); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("override: %v", err)
 	}
 }

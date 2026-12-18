@@ -8,6 +8,7 @@ import (
 	"maps"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -209,8 +210,8 @@ func (c *Client) Do(ctx context.Context, method, path string, opts *RequestOptio
 			req.Header[k] = []string{v} // the key is kept as given
 		}
 	}
-	for k, v := range opts.Headers {
-		setHeader(req.Header, k, v)
+	for _, k := range slices.Sorted(maps.Keys(opts.Headers)) {
+		setHeader(req.Header, k, opts.Headers[k])
 	}
 	if contentType != "" {
 		setHeader(req.Header, "Content-Type", contentType)
@@ -251,7 +252,7 @@ func (c *Client) Do(ctx context.Context, method, path string, opts *RequestOptio
 }
 
 // PublicationData reads /sapi/publication once and caches a successful
-// answer; the caller gets its own copy of the top-level map. The lock is not
+// answer; the caller gets its own deep copy (maps and slices), so changing it never changes the cache. The lock is not
 // held during the request: concurrent callers wait for the one in flight and
 // give up when their own ctx ends.
 func (c *Client) PublicationData(ctx context.Context) (map[string]any, error) {
@@ -261,7 +262,7 @@ func (c *Client) PublicationData(ctx context.Context) (map[string]any, error) {
 	for {
 		c.pubMu.Lock()
 		if c.pubData != nil {
-			m := maps.Clone(c.pubData)
+			m := deepCopy(c.pubData)
 			c.pubMu.Unlock()
 			return m, nil
 		}
@@ -269,18 +270,11 @@ func (c *Client) PublicationData(ctx context.Context) (map[string]any, error) {
 			done := make(chan struct{})
 			c.pubWait = done
 			c.pubMu.Unlock()
-			m, err := c.fetchPublication(ctx)
-			c.pubMu.Lock()
-			if err == nil {
-				c.pubData = m
-			}
-			c.pubWait = nil
-			c.pubMu.Unlock()
-			close(done)
+			m, err := c.leadPublication(ctx, done)
 			if err != nil {
 				return nil, err
 			}
-			return maps.Clone(m), nil
+			return deepCopy(m), nil
 		}
 		wait := c.pubWait
 		c.pubMu.Unlock()
@@ -290,6 +284,22 @@ func (c *Client) PublicationData(ctx context.Context) (map[string]any, error) {
 			return nil, connectionError(ctx.Err(), ctx.Err())
 		}
 	}
+}
+
+// leadPublication fetches the publication data for every waiter. The cache is
+// filled and the waiters are released in a defer, so a panic in the request
+// cannot strand them.
+func (c *Client) leadPublication(ctx context.Context, done chan struct{}) (m map[string]any, err error) {
+	defer func() {
+		c.pubMu.Lock()
+		if err == nil && m != nil {
+			c.pubData = m
+		}
+		c.pubWait = nil
+		c.pubMu.Unlock()
+		close(done)
+	}()
+	return c.fetchPublication(ctx)
 }
 
 func (c *Client) fetchPublication(ctx context.Context) (map[string]any, error) {

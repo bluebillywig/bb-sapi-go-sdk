@@ -263,7 +263,7 @@ func TestPublicationDataDoesNotHoldTheLockAcrossTheRequest(t *testing.T) {
 			close(started)
 		}
 		<-release
-		_, _ = io.WriteString(w, `{"a":1,"nested":{"b":2}}`)
+		_, _ = io.WriteString(w, `{"a":1,"nested":{"b":2},"list":[{"x":3}],"extra":true}`)
 	}))
 	defer srv.Close()
 	c := New("pub", fixedAuth{}, Options{BaseURI: srv.URL, Timeout: -1})
@@ -292,9 +292,11 @@ func TestPublicationDataDoesNotHoldTheLockAcrossTheRequest(t *testing.T) {
 
 	m1, _ := c.PublicationData(context.Background())
 	m1["a"] = "changed"
-	delete(m1, "nested")
+	m1["nested"].(map[string]any)["b"] = "changed"
+	m1["list"].([]any)[0].(map[string]any)["x"] = "changed"
+	delete(m1, "extra")
 	m2, _ := c.PublicationData(context.Background())
-	if _, ok := m2["nested"]; !ok || m2["a"].(json.Number).String() != "1" {
+	if m2["a"].(json.Number).String() != "1" || m2["nested"].(map[string]any)["b"].(json.Number).String() != "2" || m2["list"].([]any)[0].(map[string]any)["x"].(json.Number).String() != "3" {
 		t.Fatalf("cached map was modified through a returned copy: %v", m2)
 	}
 }
@@ -593,5 +595,60 @@ func TestNewWithRPCTokenSignsRequests(t *testing.T) {
 	id, hexPart, _ := strings.Cut(tok, "-")
 	if id != "9" || len(hexPart) != 40 {
 		t.Fatalf("token %q", tok)
+	}
+}
+
+type panicOnce struct{ done bool }
+
+func (p *panicOnce) Authenticate() map[string]string {
+	if !p.done {
+		p.done = true
+		panic("boom")
+	}
+	return nil
+}
+
+func TestPublicationDataPanicDoesNotStrandWaiters(t *testing.T) {
+	srv, _ := recorder(t, 200, `{"a":1}`)
+	c := New("pub", &panicOnce{}, Options{BaseURI: srv.URL})
+	func() {
+		defer func() { _ = recover() }()
+		_, _ = c.PublicationData(context.Background())
+	}()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	m, err := c.PublicationData(ctx)
+	if err != nil || m["a"] == nil {
+		t.Fatalf("%v %v", m, err)
+	}
+}
+
+func TestDeepCopy(t *testing.T) {
+	in := map[string]any{"a": []any{map[string]any{"b": json.Number("1")}, "s"}, "n": nil}
+	out := deepCopy(in)
+	out["a"].([]any)[0].(map[string]any)["b"] = "x"
+	out["a"].([]any)[1] = "y"
+	if in["a"].([]any)[0].(map[string]any)["b"] != json.Number("1") || in["a"].([]any)[1] != "s" {
+		t.Fatal("copy shares structure")
+	}
+	if deepCopy(nil) != nil {
+		t.Fatal("nil map")
+	}
+}
+
+func TestHeaderOverridesWithDifferingCaseAreDeterministic(t *testing.T) {
+	for range 30 {
+		srv, got := recorder(t, 200, `{}`)
+		c := New("pub", fixedAuth{}, Options{BaseURI: srv.URL})
+		if _, err := c.Do(context.Background(), "GET", "/", &RequestOptions{Headers: map[string]string{"x-a": "lower", "X-A": "upper"}}); err != nil {
+			t.Fatal(err)
+		}
+		if v := (*got)[0].header.Values("X-A"); len(v) != 1 || v[0] != "lower" { // "x-a" sorts after "X-A"
+			t.Fatalf("values %v", v)
+		}
+	}
+	m := mergeHeaders(TusHeaders(), map[string]string{"tus-resumable": "2", "TUS-RESUMABLE": "3"})
+	if len(m) != 1 || m["tus-resumable"] != "2" {
+		t.Fatalf("%v", m)
 	}
 }

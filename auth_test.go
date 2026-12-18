@@ -50,10 +50,20 @@ func TestRPCTokenAuthenticatorWithRealClock(t *testing.T) {
 }
 
 func TestRPCTokenAuthenticatorHidesSecret(t *testing.T) {
-	a := NewRPCTokenAuthenticator(5, "hunter2-secret")
-	for _, s := range []string{a.String(), a.GoString(), fmt.Sprintf("%v %+v %#v %s", a, a, a, a), fmt.Sprintf("%v", *a)} {
-		if strings.Contains(s, "hunter2") {
-			t.Fatalf("secret leaked: %s", s)
+	const secret = "hunter2-secret"
+	a := NewRPCTokenAuthenticator(5, secret)
+	for name, v := range map[string]any{"pointer": a, "value": *a, "struct in struct": struct{ Auth *RPCTokenAuthenticator }{a}} {
+		out := printEveryWay(t, v)
+		for _, verb := range []string{"%d", "%t", "%o", "%b", "%e", "%x", "%X", "%c", "%U", "%p", "%T", "%+v", "%#v", "%08.3f"} {
+			out += fmt.Sprintf(verb+"|", v)
 		}
+		for _, bad := range []string{"hunter2", secret, fmt.Sprintf("%x", secret), fmt.Sprint([]byte(secret)), fmt.Sprint([]byte(secret)[:4])} {
+			if strings.Contains(out, bad) {
+				t.Fatalf("%s: secret form %q leaked in: %s", name, bad, out)
+			}
+		}
+	}
+	if !strings.Contains(a.String(), "5") {
+		t.Fatal("id missing")
 	}
 }
