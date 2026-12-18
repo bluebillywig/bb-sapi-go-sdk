@@ -57,7 +57,7 @@ func TestRPCTokenAuthenticatorHidesSecret(t *testing.T) {
 		for _, verb := range []string{"%d", "%t", "%o", "%b", "%e", "%x", "%X", "%c", "%U", "%p", "%T", "%+v", "%#v", "%08.3f"} {
 			out += fmt.Sprintf(verb+"|", v)
 		}
-		for _, bad := range []string{"hunter2", secret, fmt.Sprintf("%x", secret), fmt.Sprint([]byte(secret)), fmt.Sprint([]byte(secret)[:4])} {
+		for _, bad := range []string{"hunter2", secret, fmt.Sprintf("%x", secret), fmt.Sprintf("%v", []byte(secret)), fmt.Sprintf("%v", []byte(secret)[:4])} {
 			if strings.Contains(out, bad) {
 				t.Fatalf("%s: secret form %q leaked in: %s", name, bad, out)
 			}

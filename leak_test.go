@@ -192,7 +192,7 @@ func TestTusErrorsAndResultsHaveNoURLOrToken(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case r.Method == "POST" && r.URL.Path == "/sapi/tus":
-			fmt.Fprintf(w, `{"tusUploadId":"u1","s3":{"partSize":5,"presignedUrls":[{"partNumber":1,"url":%q}]}}`, signed)
+			_, _ = fmt.Fprintf(w, `{"tusUploadId":"u1","s3":{"partSize":5,"presignedUrls":[{"partNumber":1,"url":%q}]}}`, signed)
 		default:
 			w.WriteHeader(412)
 		}
@@ -241,7 +241,7 @@ func TestSDKNeverLogs(t *testing.T) {
 			t.Fatal(err)
 		}
 		for _, imp := range af.Imports {
-			if banned[imp.Path.Value] && !(f == "logvalue.go" && imp.Path.Value == `"log/slog"`) {
+			if banned[imp.Path.Value] && (f != "logvalue.go" || imp.Path.Value != `"log/slog"`) {
 				t.Errorf("%s imports %s", f, imp.Path.Value)
 			}
 		}
