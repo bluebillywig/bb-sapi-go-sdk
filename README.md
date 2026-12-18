@@ -2,7 +2,7 @@
 
 Go client for the Blue Billywig SAPI, a port of the public
 [bb-sapi-node-sdk](https://github.com/bluebillywig/bb-sapi-node-sdk).
-Standard library only. Status: slice S0 (core); see "Not ported yet".
+Standard library only. Status: slice S0 (core), v0.x (the API may change between minor versions); see "Not ported yet".
 
 ```go
 import sapi "github.com/bluebillywig/bb-sapi-go-sdk"
@@ -59,7 +59,10 @@ bb-mcp's slice S1.
 - `Response` keeps the request URL in an unexported field. The standard
   printers and the redaction methods hide it, but a printer that reads
   unexported fields through reflection and unsafe (spew style) can show it.
-  Do not feed a `Response` to such a printer.
+  Do not feed a `Response` to such a printer. The same holds for a `Response`
+  or `SignedURL` held in an unexported field of your own struct: `fmt` cannot
+  call `Format` on an unexported field and prints it raw. No SDK type exposes
+  one that way; keep them in exported fields or print them yourself.
 - A 3xx answer from a cross-origin request (a presigned URL) is returned as it
   is, and its `Location` header, which can be presigned, is in `Headers`. The
   redirect is never followed.
@@ -67,22 +70,14 @@ bb-mcp's slice S1.
   `json.Number`.
 - `PutTusPart` uses the client's timeout unless `PutTusPartOptions.Timeout`
   says otherwise. The Node SDK disables the timeout for part PUTs; pass a
-  negative value to do the same.
+  negative value to do the same; more than one options value is refused with
+  `ErrTooManyOptions`.
 
-## Using this module from a private repo
+## Install
 
-While this repository is private, a project that imports it (bb-mcp, from
-slice S1) needs, and this repository itself does not:
-
-- `GOPRIVATE=github.com/bluebillywig/*` so that the Go tool does not ask the
-  public proxy and checksum database for it;
-- a token that can read this repository (for `git` over HTTPS, for example a
-  `~/.netrc` or `url.<base>.insteadOf` entry), as a secret in the consumer's CI
-  and as a build secret (not a build argument) in its Docker build;
-- a tagged release, no `replace` directive.
-
-This repository has no private dependencies, so its own CI
-(`.github/workflows/ci.yaml`) needs no secret.
+```sh
+go get github.com/bluebillywig/bb-sapi-go-sdk@v0.1.0
+```
 
 ## Development
 

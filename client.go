@@ -252,9 +252,9 @@ func (c *Client) Do(ctx context.Context, method, path string, opts *RequestOptio
 }
 
 // PublicationData reads /sapi/publication once and caches a successful
-// answer; the caller gets its own deep copy (maps and slices), so changing it never changes the cache. The lock is not
-// held during the request: concurrent callers wait for the one in flight and
-// give up when their own ctx ends.
+// answer; the caller gets its own deep copy (maps and slices), so changing it
+// never changes the cache. The lock is not held during the request: concurrent
+// callers wait for the one in flight and give up when their own ctx ends.
 func (c *Client) PublicationData(ctx context.Context) (map[string]any, error) {
 	if ctx == nil {
 		return nil, ErrNilContext

@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 	"unicode"
+	"unicode/utf8"
 )
 
 // TusResumable is the value of the Tus-Resumable header. SAPI refuses (412) a
@@ -23,14 +24,16 @@ const TusResumable = "1.0.0"
 // TusResumableHeader is the name of the Tus-Resumable header.
 const TusResumableHeader = "Tus-Resumable"
 
-// TusIDPattern is what an upload session id may look like. It goes into a
-// URL path, so only plain URL characters are accepted.
-var TusIDPattern = regexp.MustCompile(`^[A-Za-z0-9._~=+:@-]{1,255}$`)
+// tusIDPattern is what an upload session id may look like. It goes into a
+// URL path, so only plain URL characters are accepted (1 to 255 of
+// A-Z a-z 0-9 . _ ~ = + : @ -). ValidTusID is the public check.
+var tusIDPattern = regexp.MustCompile(`^[A-Za-z0-9._~=+:@-]{1,255}$`)
 
-// ValidTusID reports whether id matches TusIDPattern and is not made of dots
-// only ("." and ".." would change the path of the call).
+// ValidTusID reports whether id is 1 to 255 characters of A-Z a-z 0-9 . _ ~ =
+// + : @ - and is not made of dots only ("." and ".." would change the path of
+// the call).
 func ValidTusID(id string) bool {
-	return TusIDPattern.MatchString(id) && strings.Trim(id, ".") != ""
+	return tusIDPattern.MatchString(id) && strings.Trim(id, ".") != ""
 }
 
 // ErrInvalidTusID is returned for a session id that does not satisfy ValidTusID.
@@ -167,19 +170,24 @@ func parseTusSession(body map[string]any) (*TusSession, bool) {
 	return &TusSession{UploadID: id, PartSize: partSize, URLs: urls}, true
 }
 
+// ErrTooManyOptions is returned by PutTusPart when it gets more than one
+// PutTusPartOptions value.
+var ErrTooManyOptions = errors.New("sapi: at most one options value is accepted")
+
 // ErrInvalidETag is returned for a part with an unusable ETag or number.
 var ErrInvalidETag = errors.New("sapi: part has an unusable ETag or number")
 
 // NormalizeETag strips a weak prefix (W/) and one pair of surrounding quotes
-// and reports whether what is left is usable: not empty, no white space, no
-// quote character and at most 128 bytes.
+// and reports whether what is left is usable: not empty, at most 128 bytes,
+// valid UTF-8, and free of white space, control characters (including DEL and
+// U+0085), the quote character and the byte order mark U+FEFF.
 func NormalizeETag(raw string) (string, bool) {
 	e := strings.TrimSpace(raw)
 	e = strings.TrimPrefix(e, "W/")
 	if len(e) >= 2 && e[0] == '"' && e[len(e)-1] == '"' {
 		e = e[1 : len(e)-1]
 	}
-	if e == "" || len(e) > 128 || strings.ContainsFunc(e, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) || r == '"' || r == '\uFEFF' }) {
+	if e == "" || len(e) > 128 || !utf8.ValidString(e) || strings.ContainsFunc(e, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) || r == '"' || r == '\uFEFF' }) {
 		return "", false
 	}
 	return e, true
@@ -198,13 +206,17 @@ type PutTusPartOptions struct {
 // storage, never carrying the rpctoken, redirects refused) and returns the
 // ETag storage answers with, without quotes. A failure says only what kind it
 // was: an *HTTPError without body, a *ConnectionError, or an error wrapping
-// ErrInvalidResponse when the answer has no usable ETag.
+// ErrInvalidResponse when the answer has no usable ETag. At most one options
+// value is accepted; more than one returns ErrTooManyOptions.
 func (c *Client) PutTusPart(ctx context.Context, url SignedURL, data []byte, opts ...PutTusPartOptions) (string, error) {
 	if ctx == nil {
 		return "", ErrNilContext
 	}
 	if url == "" {
 		return "", ErrInvalidURL
+	}
+	if len(opts) > 1 {
+		return "", ErrTooManyOptions
 	}
 	var timeout time.Duration
 	if len(opts) > 0 {
