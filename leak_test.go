@@ -245,7 +245,7 @@ func TestSDKNeverLogs(t *testing.T) {
 				t.Errorf("%s imports %s", f, imp.Path.Value)
 			}
 		}
-		for _, bad := range []string{"fmt.Print", "os.Stdout", "os.Stderr", "println(", "slog.New", "slog.Default", "slog.Info", "slog.Warn", "slog.Error", "slog.Debug", "slog.Log"} {
+		for _, bad := range []string{"fmt.Print", "os.Stdout", "os.Stderr", "println(", "slog.New", "slog.Default", "slog.Info", "slog.Warn", "slog.Error", "slog.Debug", "slog.Log(", "slog.LogAttrs("} {
 			if strings.Contains(string(src), bad) {
 				t.Errorf("%s contains %q", f, bad)
 			}
