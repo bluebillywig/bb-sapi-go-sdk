@@ -8,6 +8,9 @@ import (
 	"net/http"
 	"regexp"
 	"strconv"
+	"strings"
+	"time"
+	"unicode"
 )
 
 // TusResumable is the value of the Tus-Resumable header. SAPI refuses (412) a
@@ -148,6 +151,49 @@ func parseTusSession(body map[string]any) (*TusSession, bool) {
 	return &TusSession{UploadID: id, PartSize: partSize, URLs: urls}, true
 }
 
+// ErrInvalidETag is returned for a part with an unusable ETag or number.
+var ErrInvalidETag = errors.New("sapi: part has an unusable ETag or number")
+
+// NormalizeETag strips a weak prefix (W/) and one pair of surrounding quotes
+// and reports whether what is left is usable: not empty, no white space, no
+// quote character and at most 128 bytes.
+func NormalizeETag(raw string) (string, bool) {
+	e := strings.TrimSpace(raw)
+	e = strings.TrimPrefix(e, "W/")
+	if len(e) >= 2 && e[0] == '"' && e[len(e)-1] == '"' {
+		e = e[1 : len(e)-1]
+	}
+	if e == "" || len(e) > 128 || strings.ContainsFunc(e, func(r rune) bool { return unicode.IsSpace(r) || r == '"' || r == '\uFEFF' }) {
+		return "", false
+	}
+	return e, true
+}
+
+const partPutTimeout = 30 * time.Second
+
+// PutTusPart sends one part's bytes to its presigned URL (a PUT straight to
+// storage, never carrying the rpctoken, redirects refused) and returns the
+// ETag storage answers with, without quotes. A failure says only what kind it
+// was: an *HTTPError without body, a *ConnectionError, or an error wrapping
+// ErrInvalidResponse when the answer has no usable ETag.
+func (c *Client) PutTusPart(ctx context.Context, url SignedURL, data []byte) (string, error) {
+	if data == nil {
+		data = []byte{}
+	}
+	resp, err := c.Do(ctx, http.MethodPut, url.Reveal(), &RequestOptions{Body: data, SkipAuth: true, NoRedirect: true, Timeout: partPutTimeout})
+	if err != nil {
+		return "", err
+	}
+	if !resp.OK() {
+		return "", &HTTPError{StatusCode: resp.StatusCode, Status: resp.Status, Category: resp.Category()}
+	}
+	etag, ok := NormalizeETag(resp.Header("ETag"))
+	if !ok {
+		return "", fmt.Errorf("%w: no usable ETag", ErrInvalidResponse)
+	}
+	return etag, nil
+}
+
 func checkTusID(id string) error {
 	if !TusIDPattern.MatchString(id) {
 		return ErrInvalidTusID
@@ -188,11 +234,21 @@ func (c *Client) CompleteTusUpload(ctx context.Context, uploadID string, parts [
 	if err := checkTusID(uploadID); err != nil {
 		return "", err
 	}
-	list := make([]map[string]any, 0, len(parts))
-	for _, p := range parts {
-		list = append(list, map[string]any{"PartNumber": p.Part, "ETag": p.ETag})
+	type wirePart struct {
+		PartNumber int
+		ETag       string
 	}
-	resp, err := c.tusDo(ctx, http.MethodPost, tusPathPrefix+"/"+escapeComponent(uploadID)+"/complete", RequestOptions{JSON: map[string]any{"parts": list}})
+	list := make([]wirePart, 0, len(parts))
+	for _, p := range parts {
+		etag, ok := NormalizeETag(p.ETag)
+		if !ok || p.Part < 1 {
+			return "", ErrInvalidETag
+		}
+		list = append(list, wirePart{p.Part, etag})
+	}
+	resp, err := c.tusDo(ctx, http.MethodPost, tusPathPrefix+"/"+escapeComponent(uploadID)+"/complete", RequestOptions{JSON: struct {
+		Parts []wirePart `json:"parts"`
+	}{list}})
 	if err != nil {
 		return "", err
 	}

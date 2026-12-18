@@ -27,9 +27,11 @@ obj, err := resp.JSONObject() // json.Number for numbers
   `ConnectionError` (fixed text, `errors.Is` with `context.DeadlineExceeded`
   and `context.Canceled`).
 - TUS upload sessions (`StartTusUpload`, `SignTusPart`, `CompleteTusUpload`,
-  `AbortTusUpload`); every call sends `Tus-Resumable: 1.0.0`. Presigned URLs
-  are `SignedURL` values that print as `[redacted]`; call `Reveal()` where the
-  URL is needed.
+  `AbortTusUpload`, and `PutTusPart` for the part PUT to storage: no token, no
+  redirects, ETag returned without quotes); every session call sends
+  `Tus-Resumable: 1.0.0`. ETags are normalised and validated before a complete.
+  Presigned URLs are `SignedURL` values that print as `[redacted]`; call
+  `Reveal()` where the URL is needed.
 - Commonclip: `GetCommonClip`, `GetClipInfo`, `UpdateCommonClip`,
   `PublishCommonClip`.
 
@@ -37,7 +39,12 @@ obj, err := resp.JSONObject() // json.Number for numbers
 
 - Transport errors never carry a URL: the text of the standard library's
   `*url.Error` is dropped.
-- The SDK never logs and never prints (a test checks the imports).
+- `Response`, `HTTPError` and `SignedURL` print, marshal and log as redacted
+  text (status only); the body stays reachable through the field.
+- Redirects are followed only inside the SAPI origin, without a Referer; a
+  request to another origin (a presigned URL) never follows one.
+- The SDK never logs and never prints (a test checks the imports;
+  `logvalue.go` only implements `slog.LogValuer`).
 - JSON is decoded with `UseNumber` and encoded without HTML escaping.
 - Tests use `httptest`; a test asserts that no error, `String()` or log line
   contains a presigned URL or a token.
@@ -46,6 +53,15 @@ obj, err := resp.JSONObject() // json.Number for numbers
 
 See the list in the S0 pull request; the rest of the Node SDK follows after
 bb-mcp's slice S1.
+
+## S0 follow-ups (not done, for the PO to decide)
+
+- CI: there is none and none was added. A workflow would run `go vet ./...`
+  and `go test -race ./...` (plus golangci-lint v2 with `--new-from-rev`).
+  Open points: which runner, `GOPRIVATE=github.com/bluebillywig/*` and a
+  token as CI secret and Docker build secret while the repo is private, and a
+  tagged release (no `replace` directives) before bb-mcp slice S1 pins it.
+- golangci-lint has not been run yet (not installed on the work horse).
 
 ## Development
 

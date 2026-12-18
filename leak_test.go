@@ -3,10 +3,12 @@ package sapi
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"go/parser"
 	"go/token"
+	"io"
 	"log/slog"
 	"net"
 	"net/http"
@@ -120,14 +122,69 @@ func TestNoErrorCarriesAPresignedURLOrToken(t *testing.T) {
 	}
 }
 
-func TestHTTPErrorFromPresignedPutHasNoURL(t *testing.T) {
-	srv, _ := recorder(t, 403, `<Error>SignatureDoesNotMatch</Error>`)
+const s3Denied = `<?xml version="1.0" encoding="UTF-8"?><Error><Code>SignatureDoesNotMatch</Code><Message>The request signature we calculated does not match the signature you provided.</Message><AWSAccessKeyId>AKIAEXAMPLE</AWSAccessKeyId><StringToSign>PUT SECRETSIGNATURE</StringToSign><SignatureProvided>SECRETSIGNATURE</SignatureProvided><RequestId>R1</RequestId></Error>`
+
+// printEveryWay renders v through fmt verbs, JSON and both slog handlers.
+func printEveryWay(t *testing.T, v any) string {
+	t.Helper()
+	var sb strings.Builder
+	for _, verb := range []string{"%v", "%+v", "%#v", "%s", "%q", "%x", "%d"} {
+		fmt.Fprintf(&sb, verb+"|", v)
+	}
+	b, err := json.Marshal(v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sb.Write(b)
+	enc, err := EncodeJSON(v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sb.Write(enc)
+	var buf bytes.Buffer
+	slog.New(slog.NewJSONHandler(&buf, nil)).Info("x", "v", v)
+	slog.New(slog.NewTextHandler(&buf, nil)).Info("x", "v", v)
+	slog.New(slog.NewJSONHandler(&buf, nil)).Info("x", slog.Any("v", v))
+	sb.Write(buf.Bytes())
+	return sb.String()
+}
+
+func TestHTTPErrorFromPresignedPutHasNoURLOrBody(t *testing.T) {
+	srv, _ := recorder(t, 403, s3Denied)
 	c := New("pub", fixedAuth{}, Options{BaseURI: "https://sapi.example"})
 	r, err := c.Do(context.Background(), "PUT", srv.URL+"/b/k?"+secretSig, &RequestOptions{Body: []byte("x")})
 	if err != nil {
 		t.Fatal(err)
 	}
-	assertNoLeak(t, "403", everyText(r.AssertOK()), srv.URL)
+	aerr := r.AssertOK()
+	var he *HTTPError
+	if !errors.As(aerr, &he) || he.Body != s3Denied {
+		t.Fatal("the body must stay available in the field")
+	}
+	assertNoLeak(t, "403", everyText(aerr), srv.URL, "AKIAEXAMPLE", "SignatureProvided", "StringToSign")
+	assertNoLeak(t, "403 printed", printEveryWay(t, aerr), srv.URL, "AKIAEXAMPLE", "SignatureProvided", "StringToSign")
+	assertNoLeak(t, "403 value", printEveryWay(t, *he), srv.URL, "AKIAEXAMPLE", "SignatureProvided", "StringToSign")
+	assertNoLeak(t, "403 pointer", printEveryWay(t, he), srv.URL, "AKIAEXAMPLE", "SignatureProvided", "StringToSign")
+}
+
+func TestResponseHasNoURLHeadersOrBodyInAnyForm(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Secret-Header", "SECRETSIGNATURE")
+		w.WriteHeader(403)
+		_, _ = io.WriteString(w, s3Denied)
+	}))
+	defer srv.Close()
+	c := New("pub", fixedAuth{}, Options{BaseURI: srv.URL})
+	r, err := c.Do(context.Background(), "PUT", srv.URL+"/b/k?"+secretSig, &RequestOptions{Body: []byte("x")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, v := range map[string]any{"pointer": r, "value": *r} {
+		assertNoLeak(t, "response "+name, printEveryWay(t, v), srv.URL, "AKIAEXAMPLE", "SignatureProvided", "StringToSign", "X-Secret-Header", "SignatureDoesNotMatch")
+	}
+	if r.Header("X-Secret-Header") != "SECRETSIGNATURE" || len(r.Body) == 0 {
+		t.Fatal("accessors must still work")
+	}
 }
 
 func TestTusErrorsAndResultsHaveNoURLOrToken(t *testing.T) {
@@ -169,6 +226,8 @@ func TestSDKNeverLogs(t *testing.T) {
 		t.Fatal(err)
 	}
 	banned := map[string]bool{`"log"`: true, `"log/slog"`: true}
+	// logvalue.go only implements slog.LogValuer (redaction); it may import
+	// log/slog for slog.Value but must not create or call a logger.
 	for _, f := range files {
 		if strings.HasSuffix(f, "_test.go") {
 			continue
@@ -182,11 +241,11 @@ func TestSDKNeverLogs(t *testing.T) {
 			t.Fatal(err)
 		}
 		for _, imp := range af.Imports {
-			if banned[imp.Path.Value] {
+			if banned[imp.Path.Value] && !(f == "logvalue.go" && imp.Path.Value == `"log/slog"`) {
 				t.Errorf("%s imports %s", f, imp.Path.Value)
 			}
 		}
-		for _, bad := range []string{"fmt.Print", "os.Stdout", "os.Stderr", "println("} {
+		for _, bad := range []string{"fmt.Print", "os.Stdout", "os.Stderr", "println(", "slog.New", "slog.Default", "slog.Info", "slog.Warn", "slog.Error", "slog.Debug", "slog.Log"} {
 			if strings.Contains(string(src), bad) {
 				t.Errorf("%s contains %q", f, bad)
 			}

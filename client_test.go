@@ -2,12 +2,16 @@ package sapi
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -164,22 +168,169 @@ func TestAuthHeaderKeepsItsNameOnTheWire(t *testing.T) {
 	}
 }
 
-func TestRedirectToOtherOriginDropsToken(t *testing.T) {
-	var gotToken string
-	other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		gotToken = r.Header.Get("rpctoken")
-	}))
+func TestRedirectToOtherOriginIsNotFollowed(t *testing.T) {
+	contacted := false
+	other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { contacted = true }))
 	defer other.Close()
 	sapi := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, other.URL+"/elsewhere?sig=SECRETSIG", http.StatusFound)
 	}))
 	defer sapi.Close()
 	c := New("pub", fixedAuth{}, Options{BaseURI: sapi.URL})
-	if _, err := c.Do(context.Background(), "GET", "/x", nil); err != nil {
+	r, err := c.Do(context.Background(), "GET", "/x", nil)
+	if err != nil {
 		t.Fatal(err)
 	}
-	if gotToken != "" {
-		t.Fatalf("token followed the redirect to another origin: %q", gotToken)
+	if contacted || r.StatusCode != 302 {
+		t.Fatalf("redirect to another origin was followed (contacted=%v, status=%d)", contacted, r.StatusCode)
+	}
+}
+
+func TestRedirectsOutsideSapiOriginAreNotFollowed(t *testing.T) {
+	// A request that starts on another origin (a presigned URL) never follows.
+	hit := false
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { hit = true }))
+	defer target.Close()
+	storage := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, target.URL+"/y", http.StatusTemporaryRedirect)
+	}))
+	defer storage.Close()
+	c := New("pub", fixedAuth{}, Options{BaseURI: "http://sapi.invalid"})
+	r, err := c.Do(context.Background(), "PUT", storage.URL+"/k", &RequestOptions{Body: []byte("x")})
+	if err != nil || hit || r.StatusCode != 307 {
+		t.Fatalf("err=%v hit=%v status=%d", err, hit, r.StatusCode)
+	}
+}
+
+func TestSameOriginRedirectIsFollowedWithoutReferer(t *testing.T) {
+	var second seen
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/a" {
+			http.Redirect(w, r, "/b", http.StatusFound)
+			return
+		}
+		second = seen{path: r.URL.Path, header: r.Header.Clone()}
+	}))
+	defer srv.Close()
+	c := New("pub", fixedAuth{}, Options{BaseURI: srv.URL})
+	if _, err := c.Do(context.Background(), "GET", "/a", &RequestOptions{Headers: map[string]string{"Referer": "https://x.example/?sig=SECRETSIG"}}); err != nil {
+		t.Fatal(err)
+	}
+	if second.path != "/b" || second.header.Get("Referer") != "" || second.header.Get("rpctoken") == "" {
+		t.Fatalf("%+v", second)
+	}
+}
+
+func TestHeaderOverrideReplacesAuthInAnyCase(t *testing.T) {
+	for _, name := range []string{"rpctoken", "RPCTOKEN", "Rpctoken", "rPcToKeN"} {
+		t.Run(name, func(t *testing.T) {
+			srv, got := recorder(t, 200, `{}`)
+			c := New("pub", fixedAuth{}, Options{BaseURI: srv.URL})
+			if _, err := c.Do(context.Background(), "GET", "/", &RequestOptions{Headers: map[string]string{name: "mine"}}); err != nil {
+				t.Fatal(err)
+			}
+			vals := (*got)[0].header.Values("rpctoken")
+			if len(vals) != 1 || vals[0] != "mine" {
+				t.Fatalf("rpctoken values = %v", vals)
+			}
+		})
+	}
+}
+
+func TestNilContext(t *testing.T) {
+	var ctx context.Context
+	c := New("pub", fixedAuth{}, Options{BaseURI: "http://x.invalid"})
+	if _, err := c.Do(ctx, "GET", "/", nil); !errors.Is(err, ErrNilContext) || errors.Is(err, ErrInvalidURL) {
+		t.Fatalf("Do: %v", err)
+	}
+	if _, err := c.PublicationData(ctx); !errors.Is(err, ErrNilContext) {
+		t.Fatalf("PublicationData: %v", err)
+	}
+	if _, err := c.GetCommonClip(ctx, "1", CommonClipGetOptions{}); !errors.Is(err, ErrNilContext) {
+		t.Fatalf("GetCommonClip: %v", err)
+	}
+	if _, err := c.PutTusPart(ctx, "https://s3.example/k", nil); !errors.Is(err, ErrNilContext) {
+		t.Fatalf("PutTusPart: %v", err)
+	}
+}
+
+func TestPublicationDataDoesNotHoldTheLockAcrossTheRequest(t *testing.T) {
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var calls int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if atomic.AddInt32(&calls, 1) == 1 {
+			close(started)
+		}
+		<-release
+		_, _ = io.WriteString(w, `{"a":1,"nested":{"b":2}}`)
+	}))
+	defer srv.Close()
+	c := New("pub", fixedAuth{}, Options{BaseURI: srv.URL, Timeout: -1})
+
+	leader := make(chan error, 1)
+	go func() { _, err := c.PublicationData(context.Background()); leader <- err }()
+	<-started
+
+	// A second caller with a short deadline must give up on its own.
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+	defer cancel()
+	begin := time.Now()
+	if _, err := c.PublicationData(ctx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("waiter err = %v", err)
+	}
+	if time.Since(begin) > 2*time.Second {
+		t.Fatal("waiter was blocked by the lock")
+	}
+	close(release)
+	if err := <-leader; err != nil {
+		t.Fatal(err)
+	}
+	if n := atomic.LoadInt32(&calls); n != 1 {
+		t.Fatalf("requests = %d, want 1", n)
+	}
+
+	m1, _ := c.PublicationData(context.Background())
+	m1["a"] = "changed"
+	delete(m1, "nested")
+	m2, _ := c.PublicationData(context.Background())
+	if _, ok := m2["nested"]; !ok || m2["a"].(json.Number).String() != "1" {
+		t.Fatalf("cached map was modified through a returned copy: %v", m2)
+	}
+}
+
+func TestPublicationDataConcurrentCallersShareOneRequest(t *testing.T) {
+	var calls int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&calls, 1)
+		time.Sleep(50 * time.Millisecond)
+		_, _ = io.WriteString(w, `{"a":1}`)
+	}))
+	defer srv.Close()
+	c := New("pub", fixedAuth{}, Options{BaseURI: srv.URL})
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if m, err := c.PublicationData(context.Background()); err != nil || m["a"] == nil {
+				t.Errorf("%v %v", m, err)
+			}
+		}()
+	}
+	wg.Wait()
+	if n := atomic.LoadInt32(&calls); n != 1 {
+		t.Fatalf("requests = %d, want 1", n)
+	}
+}
+
+func TestGoModDirective(t *testing.T) {
+	b, err := os.ReadFile("go.mod")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(b), "\ngo 1.27.5\n") || strings.Contains(string(b), "toolchain") {
+		t.Fatalf("go.mod:\n%s", b)
 	}
 }
 

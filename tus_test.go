@@ -3,8 +3,10 @@ package sapi
 import (
 	"context"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"io"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -182,7 +184,7 @@ func TestCompleteTusUpload(t *testing.T) {
 			if (err != nil) != tt.wantErr || res != tt.want {
 				t.Fatalf("res=%q err=%v", res, err)
 			}
-			if b := (*got)[0].body; b != `{"parts":[{"ETag":"etag1","PartNumber":1},{"ETag":"etag2","PartNumber":2}]}` {
+			if b := (*got)[0].body; b != `{"parts":[{"PartNumber":1,"ETag":"etag1"},{"PartNumber":2,"ETag":"etag2"}]}` {
 				t.Fatalf("body %s", b)
 			}
 		})
@@ -258,5 +260,210 @@ func TestPresignedPutDoesNotCarryToken(t *testing.T) {
 	}
 	if gotToken != "" || gotCL != "6" || r.Header("ETag") != `"etag-1"` {
 		t.Fatalf("token=%q cl=%q etag=%q", gotToken, gotCL, r.Header("ETag"))
+	}
+}
+
+func TestNormalizeETag(t *testing.T) {
+	tests := []struct {
+		in   string
+		want string
+		ok   bool
+	}{
+		{`abc`, "abc", true},
+		{`"abc"`, "abc", true},
+		{`W/"abc"`, "abc", true},
+		{`  "abc"  `, "abc", true},
+		{`"d41d8cd98f00b204e9800998ecf8427e-2"`, "d41d8cd98f00b204e9800998ecf8427e-2", true},
+		{strings.Repeat("a", 128), strings.Repeat("a", 128), true},
+		{strings.Repeat("a", 129), "", false},
+		{``, "", false},
+		{`""`, "", false},
+		{`W/`, "", false},
+		{`a b`, "", false},
+		{"a\tb", "", false},
+		{"a\u00a0b", "", false},
+		{"a\ufeffb", "", false},
+		{`a"b`, "", false},
+		{`"a"b"`, "", false},
+		{`"abc`, "", false},
+	}
+	for _, tt := range tests {
+		got, ok := NormalizeETag(tt.in)
+		if got != tt.want || ok != tt.ok {
+			t.Errorf("NormalizeETag(%q) = %q, %v; want %q, %v", tt.in, got, ok, tt.want, tt.ok)
+		}
+	}
+}
+
+func TestCompleteTusUploadNormalisesAndValidatesETags(t *testing.T) {
+	c, got := tusServer(t, 200, `{}`)
+	if _, err := c.CompleteTusUpload(context.Background(), "u1", []TusPart{{1, `W/"aa"`}, {2, `"bb"`}}); err != nil {
+		t.Fatal(err)
+	}
+	if b := (*got)[0].body; b != `{"parts":[{"PartNumber":1,"ETag":"aa"},{"PartNumber":2,"ETag":"bb"}]}` {
+		t.Fatalf("body %s", b)
+	}
+	for _, bad := range []TusPart{{1, ""}, {1, "a b"}, {1, `a"b`}, {1, strings.Repeat("x", 129)}, {0, "ok"}} {
+		before := len(*got)
+		if _, err := c.CompleteTusUpload(context.Background(), "u1", []TusPart{bad}); !errors.Is(err, ErrInvalidETag) {
+			t.Errorf("%+v: err = %v", bad, err)
+		}
+		if len(*got) != before {
+			t.Errorf("%+v: a request was sent", bad)
+		}
+	}
+}
+
+func TestPutTusPart(t *testing.T) {
+	tests := []struct {
+		name    string
+		status  int
+		etag    string
+		body    string
+		want    string
+		wantErr string // "", "http", "invalid"
+	}{
+		{"quoted etag", 200, `"abc123"`, ``, "abc123", ""},
+		{"weak etag", 200, `W/"abc123"`, ``, "abc123", ""},
+		{"bare etag", 200, `abc123`, ``, "abc123", ""},
+		{"missing etag", 200, ``, ``, "", "invalid"},
+		{"etag with space", 200, `"a b"`, ``, "", "invalid"},
+		{"etag too long", 200, `"` + strings.Repeat("a", 129) + `"`, ``, "", "invalid"},
+		{"denied", 403, ``, s3Denied, "", "http"},
+		{"server error", 500, `"abc"`, ``, "", "http"},
+		{"redirect is not followed", 307, ``, ``, "", "http"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var got seen
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				b, _ := io.ReadAll(r.Body)
+				got = seen{r.Method, r.URL.Path, r.URL.RawQuery, string(b), r.Header.Clone(), r.ContentLength}
+				if tt.etag != "" {
+					w.Header().Set("ETag", tt.etag)
+				}
+				if tt.status == 307 {
+					w.Header().Set("Location", "/elsewhere?sig=SECRETSIGNATURE")
+				}
+				w.WriteHeader(tt.status)
+				_, _ = io.WriteString(w, tt.body)
+			}))
+			defer srv.Close()
+			// The SAPI origin is the same server here: the token must still not go to a part PUT.
+			c := New("pub", fixedAuth{}, Options{BaseURI: srv.URL})
+			u := SignedURL(srv.URL + "/k?partNumber=1&" + secretSig)
+			etag, err := c.PutTusPart(context.Background(), u, []byte("part-bytes"))
+			switch tt.wantErr {
+			case "":
+				if err != nil || etag != tt.want {
+					t.Fatalf("%q %v", etag, err)
+				}
+			case "http":
+				var he *HTTPError
+				if !errors.As(err, &he) || he.Body != "" {
+					t.Fatalf("err = %v", err)
+				}
+			case "invalid":
+				if !errors.Is(err, ErrInvalidResponse) {
+					t.Fatalf("err = %v", err)
+				}
+			}
+			if err != nil {
+				assertNoLeak(t, tt.name, everyText(err), srv.URL, "SignatureProvided", "AKIAEXAMPLE")
+			}
+			if got.method != "PUT" || got.body != "part-bytes" || got.contentLength != 10 || got.header.Get("rpctoken") != "" || got.path != "/k" {
+				t.Fatalf("%+v", got)
+			}
+		})
+	}
+}
+
+func TestPutTusPartDoesNotFollowRedirect(t *testing.T) {
+	hit := false
+	next := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { hit = true }))
+	defer next.Close()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, next.URL, http.StatusTemporaryRedirect)
+	}))
+	defer srv.Close()
+	// Even when the part URL is on the SAPI origin and so is allowed to redirect elsewhere in general.
+	c := New("pub", fixedAuth{}, Options{BaseURI: srv.URL})
+	if _, err := c.PutTusPart(context.Background(), SignedURL(srv.URL+"/k"), []byte("x")); err == nil || hit {
+		t.Fatalf("err=%v hit=%v", err, hit)
+	}
+}
+
+func TestWholeNumber(t *testing.T) {
+	tests := []struct {
+		in   any
+		want int64
+		ok   bool
+	}{
+		{json.Number("5242880"), 5242880, true},
+		{json.Number("5242880.0"), 5242880, true},
+		{json.Number("5e6"), 5000000, true},
+		{json.Number("5E6"), 5000000, true},
+		{json.Number("1.5"), 0, false},
+		{json.Number("9007199254740992"), 9007199254740992, true},
+		{json.Number("9007199254740993"), 9007199254740993, true}, // exact integer text: kept
+		{json.Number("9.1e15"), 0, false},
+		{json.Number("1e400"), 0, false},
+		{json.Number("abc"), 0, false},
+		{5242880.0, 5242880, true},
+		{1.5, 0, false},
+		{math.NaN(), 0, false},
+		{math.Inf(1), 0, false},
+		{1e300, 0, false},
+		{" 7 ", 7, true},
+		{"7.0", 7, true},
+		{"5e6", 5000000, true},
+		{"7.5", 0, false},
+		{"", 0, false},
+		{true, 0, false},
+		{nil, 0, false},
+	}
+	for _, tt := range tests {
+		got, ok := wholeNumber(tt.in)
+		if got != tt.want || ok != tt.ok {
+			t.Errorf("wholeNumber(%#v) = %d, %v; want %d, %v", tt.in, got, ok, tt.want, tt.ok)
+		}
+	}
+}
+
+func TestParseSignedURL(t *testing.T) {
+	https := "https://s3.example/"
+	tests := []struct {
+		name string
+		in   any
+		ok   bool
+	}{
+		{"plain", https + "k?sig=1", true},
+		{"not a string", 5, false},
+		{"http", "http://s3.example/k", false},
+		{"scheme only", "https://", false},
+		{"space", https + "a b", false},
+		{"tab", https + "a\tb", false},
+		{"newline", https + "a\nb", false},
+		{"no-break space", https + "a\u00a0b", false},
+		{"em space", https + "a\u2003b", false},
+		{"next line U+0085", https + "a\u0085b", false},
+		{"line separator", https + "a\u2028b", false},
+		{"BOM", https + "a\ufeffb", false},
+		{"trailing BOM", https + "k\ufeff", false},
+		{"control", https + "a\x01b", false},
+		{"backslash", https + "a\\b", false},
+		{"invalid utf-8", https + "a\xffb", false},
+		{"4000 units ascii", https + strings.Repeat("a", 4000-len(https)), true},
+		{"4001 units ascii", https + strings.Repeat("a", 4001-len(https)), false},
+		{"BMP chars count as one unit each", https + strings.Repeat("\u00e9", 4000-len(https)), true},
+		{"astral chars count as two units", https + strings.Repeat("\U0001F600", (4000-len(https))/2), true},
+		{"astral chars over the limit", https + strings.Repeat("\U0001F600", (4000-len(https))/2+1), false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if _, ok := parseSignedURL(tt.in); ok != tt.ok {
+				t.Fatalf("ok = %v, want %v", ok, tt.ok)
+			}
+		})
 	}
 }
