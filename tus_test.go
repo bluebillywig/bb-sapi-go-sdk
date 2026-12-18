@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -214,13 +215,13 @@ func TestAbortTusUpload(t *testing.T) {
 	}
 }
 
-func TestTusIDPattern(t *testing.T) {
+func TestValidTusIDPattern(t *testing.T) {
 	tests := map[string]bool{
 		"abc": true, "a.b": true, ".a": true, "a..": true, "A.b_c~d=e+f:g@h-i": true, strings.Repeat("a", 255): true,
-		"": false, strings.Repeat("a", 256): false, "a/b": false, "a b": false, "a?b": false, "a%2fb": false, "ä": false, "a\nb": false,
+		"": false, strings.Repeat("a", 256): false, "a/b": false, "a b": false, "a?b": false, "a%2fb": false, "ä": false, "a\nb": false, ".": false, "..": false, "...": false,
 	}
 	for id, want := range tests {
-		if got := TusIDPattern.MatchString(id); got != want {
+		if got := ValidTusID(id); got != want {
 			t.Errorf("%q: %v, want %v", id, got, want)
 		}
 	}
@@ -287,6 +288,8 @@ func TestNormalizeETag(t *testing.T) {
 		{`a"b`, "", false},
 		{"a\x00b", "", false},
 		{"a\x7fb", "", false},
+		{"a\xffb", "", false},
+		{"a\xc3", "", false},
 		{"a\u0085b", "", false},
 		{`"a"b"`, "", false},
 		{`"abc`, "", false},
@@ -512,29 +515,55 @@ func TestPutTusPartTimeoutAndEmptyURL(t *testing.T) {
 	if _, err := New("p", nil, Options{BaseURI: "http://x.invalid"}).PutTusPart(context.Background(), "", []byte("x")); !errors.Is(err, ErrInvalidURL) {
 		t.Fatalf("empty URL: %v", err)
 	}
-	release := make(chan struct{})
+	if _, err := New("p", nil, Options{BaseURI: "http://x.invalid"}).PutTusPart(context.Background(), "http://x.invalid/k", []byte("x"), PutTusPartOptions{}, PutTusPartOptions{}); !errors.Is(err, ErrTooManyOptions) {
+		t.Fatalf("two options: %v", err)
+	}
+	// The handler answers only when the test opens the gate (or the request
+	// is cancelled), and says when a request has arrived (only the held call is
+	// waited for). No sleeps for ordering.
+	gate := make(chan struct{})
+	arrived := make(chan struct{}, 8)
 	slow := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		arrived <- struct{}{}
 		select {
-		case <-release:
-		case <-time.After(300 * time.Millisecond):
+		case <-gate:
+			w.Header().Set("ETag", `"late"`)
+		case <-r.Context().Done():
 		}
-		w.Header().Set("ETag", `"late"`)
 	}))
 	defer slow.Close()
-	defer close(release)
+	var once sync.Once
+	open := func() { once.Do(func() { close(gate) }) }
+	defer open()
 	url := SignedURL(slow.URL + "/k")
-	// Default: the client's configured timeout.
 	c := New("pub", fixedAuth{}, Options{BaseURI: "http://sapi.invalid", Timeout: 30 * time.Millisecond})
+
+	// Override: a negative value disables the timeout. Start such a call, wait
+	// until the server holds it, then let a default-timeout call (the client's
+	// configured timeout) expire against the same gate: by then the first call
+	// has outlived that timeout. Only then open the gate; it must succeed.
+	type result struct {
+		etag string
+		err  error
+	}
+	disabled := make(chan result, 1)
+	go func() {
+		etag, err := c.PutTusPart(context.Background(), url, []byte("x"), PutTusPartOptions{Timeout: -1})
+		disabled <- result{etag, err}
+	}()
+	<-arrived
 	if _, err := c.PutTusPart(context.Background(), url, []byte("x")); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("configured timeout not used: %v", err)
 	}
-	// Override: a negative value disables it, and a client-wide timeout does not apply.
-	if etag, err := c.PutTusPart(context.Background(), url, []byte("x"), PutTusPartOptions{Timeout: -1}); err != nil || etag != "late" {
-		t.Fatalf("%q %v", etag, err)
-	}
-	// Override: a short one.
+	// Override: a short one on a client with a long timeout. The calls that
+	// time out may expire before they reach the handler, so nothing waits for
+	// their arrival.
 	c2 := New("pub", fixedAuth{}, Options{BaseURI: "http://sapi.invalid", Timeout: time.Hour})
-	if _, err := c2.PutTusPart(context.Background(), url, []byte("x"), PutTusPartOptions{Timeout: 20 * time.Millisecond}); !errors.Is(err, context.DeadlineExceeded) {
+	if _, err := c2.PutTusPart(context.Background(), url, []byte("x"), PutTusPartOptions{Timeout: 50 * time.Millisecond}); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("override: %v", err)
+	}
+	open()
+	if r := <-disabled; r.err != nil || r.etag != "late" {
+		t.Fatalf("%q %v", r.etag, r.err)
 	}
 }

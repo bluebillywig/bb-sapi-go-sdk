@@ -16,6 +16,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -44,9 +45,15 @@ func assertNoLeak(t *testing.T, label, text string, extra ...string) {
 }
 
 func TestNoErrorCarriesAPresignedURLOrToken(t *testing.T) {
-	closed := httptest.NewServer(http.NotFoundHandler())
-	closedURL := closed.URL
-	closed.Close() // connection refused from here on
+	// Connection refused is simulated by a transport that fails the dial. A
+	// closed httptest port is not stable: another process or test can take
+	// it over and then answer the request.
+	const closedURL = "http://127.0.0.1:1"
+	refuse := &http.Client{Transport: &http.Transport{
+		DialContext: func(context.Context, string, string) (net.Conn, error) {
+			return nil, &net.OpError{Op: "dial", Net: "tcp", Err: syscall.ECONNREFUSED}
+		},
+	}}
 
 	hang := make(chan struct{})
 	slow := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -89,21 +96,22 @@ func TestNoErrorCarriesAPresignedURLOrToken(t *testing.T) {
 		target string
 		ctx    context.Context
 		opts   RequestOptions
+		hc     *http.Client
 	}{
-		{"connection refused, relative", closedURL, "/sapi/x?" + secretSig, context.Background(), RequestOptions{Query: map[string]string{"k": "SECRETSIGNATURE"}}},
-		{"connection refused, presigned absolute", closedURL, closedURL + "/bucket/key?" + secretSig, context.Background(), RequestOptions{Body: []byte("x")}},
-		{"timeout", slow.URL, slow.URL + "/p?" + secretSig, context.Background(), RequestOptions{Timeout: 20 * time.Millisecond}},
-		{"canceled", slow.URL, slow.URL + "/p?" + secretSig, canceled, RequestOptions{}},
-		{"redirect loop", loop.URL, loop.URL + "/p?" + secretSig, context.Background(), RequestOptions{}},
-		{"untrusted certificate", tlsSrv.URL, tlsSrv.URL + "/p?" + secretSig, context.Background(), RequestOptions{}},
-		{"connection dropped", reset.URL, reset.URL + "/p?" + secretSig, context.Background(), RequestOptions{}},
-		{"body cut short", trunc.URL, trunc.URL + "/p?" + secretSig, context.Background(), RequestOptions{}},
-		{"dns failure", "http://host.invalid", "http://host.invalid/p?" + secretSig, context.Background(), RequestOptions{}},
-		{"unparseable", "http://x.example", "https://bad host/p?" + secretSig, context.Background(), RequestOptions{}},
+		{"connection refused, relative", closedURL, "/sapi/x?" + secretSig, context.Background(), RequestOptions{Query: map[string]string{"k": "SECRETSIGNATURE"}}, refuse},
+		{"connection refused, presigned absolute", closedURL, closedURL + "/bucket/key?" + secretSig, context.Background(), RequestOptions{Body: []byte("x")}, refuse},
+		{"timeout", slow.URL, slow.URL + "/p?" + secretSig, context.Background(), RequestOptions{Timeout: 20 * time.Millisecond}, nil},
+		{"canceled", slow.URL, slow.URL + "/p?" + secretSig, canceled, RequestOptions{}, nil},
+		{"redirect loop", loop.URL, loop.URL + "/p?" + secretSig, context.Background(), RequestOptions{}, nil},
+		{"untrusted certificate", tlsSrv.URL, tlsSrv.URL + "/p?" + secretSig, context.Background(), RequestOptions{}, nil},
+		{"connection dropped", reset.URL, reset.URL + "/p?" + secretSig, context.Background(), RequestOptions{}, nil},
+		{"body cut short", trunc.URL, trunc.URL + "/p?" + secretSig, context.Background(), RequestOptions{}, nil},
+		{"dns failure", "http://host.invalid", "http://host.invalid/p?" + secretSig, context.Background(), RequestOptions{}, nil},
+		{"unparseable", "http://x.example", "https://bad host/p?" + secretSig, context.Background(), RequestOptions{}, nil},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			c := New("pub", fixedAuth{}, Options{BaseURI: tt.base})
+			c := New("pub", fixedAuth{}, Options{BaseURI: tt.base, HTTPClient: tt.hc})
 			_, err := c.Do(tt.ctx, "PUT", tt.target, &tt.opts)
 			if err == nil {
 				t.Fatal("expected an error")
