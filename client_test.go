@@ -637,13 +637,18 @@ func TestDeepCopy(t *testing.T) {
 }
 
 func TestHeaderOverridesWithDifferingCaseAreDeterministic(t *testing.T) {
-	for range 30 {
-		srv, got := recorder(t, 200, `{}`)
-		c := New("pub", fixedAuth{}, Options{BaseURI: srv.URL})
+	// One server (one connection) for all rounds: a server per round used up
+	// the ephemeral ports when many test binaries ran in parallel.
+	srv, got := recorder(t, 200, `{}`)
+	c := New("pub", fixedAuth{}, Options{BaseURI: srv.URL})
+	for i := range 30 {
 		if _, err := c.Do(context.Background(), "GET", "/", &RequestOptions{Headers: map[string]string{"x-a": "lower", "X-A": "upper"}}); err != nil {
 			t.Fatal(err)
 		}
-		if v := (*got)[0].header.Values("X-A"); len(v) != 1 || v[0] != "lower" { // "x-a" sorts after "X-A"
+		if len(*got) != i+1 {
+			t.Fatalf("%d requests after round %d", len(*got), i)
+		}
+		if v := (*got)[i].header.Values("X-A"); len(v) != 1 || v[0] != "lower" { // "x-a" sorts after "X-A"
 			t.Fatalf("values %v", v)
 		}
 	}
