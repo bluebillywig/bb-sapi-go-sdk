@@ -35,6 +35,44 @@ obj, err := resp.JSONObject() // json.Number for numbers
   `Reveal()` where the URL is needed.
 - Commonclip: `GetCommonClip`, `GetClipInfo`, `UpdateCommonClip`,
   `PublishCommonClip`.
+- Playlists, channels and playouts: `List`, `Get`, `Create`, `Update` and
+  `Delete`, see below.
+
+## Playlists, channels and playouts
+
+`Client.Playlists()`, `Client.Channels()` and `Client.Playouts()` have the same
+methods. Entities are plain maps, so every SAPI field can be used.
+
+```go
+page, err := c.Playlists().List(ctx, sapi.ListOptions{Limit: 50})
+// page.NumFound, page.Items
+
+playlist, err := c.Playlists().Create(ctx, map[string]any{
+	"title": "My playlist", "status": "published", "listtype": "static",
+	"items": []any{map[string]any{"id": "123", "type": "MediaClip"}},
+})
+id, _ := sapi.EntityID(playlist)
+
+playlist, err = c.Playlists().Get(ctx, id)
+playlist, err = c.Playlists().Update(ctx, id, map[string]any{
+	"title": "New title", "status": "published", "listtype": "static", // see the warning below
+	"items": []any{map[string]any{"id": "123", "type": "MediaClip"}},
+})
+err = c.Playlists().Delete(ctx, id)
+```
+
+A non-2xx answer is an `*sapi.HTTPError`.
+
+**Warning:** SAPI does not keep every field that an `Update` leaves out:
+
+- Playlists: a static playlist loses all its items unless both `listtype`
+  (`static`) and `items` are sent. `Create` needs both as well. The `items` of
+  a `Get` leave out projects, so add those yourself.
+- Playlists: without `cat`, the playlist loses its tags.
+- Playlists and channels: without `status`, a published one becomes a draft.
+
+`Update` always puts the id in the body, because SAPI makes a new playlist when
+it is missing there. `Create` refuses props with an `id` for the same reason.
 
 ## Rules
 
@@ -52,8 +90,10 @@ obj, err := resp.JSONObject() // json.Number for numbers
 
 ## Not ported yet
 
-Only the core is here: requests, auth, errors, TUS uploads, commonclip and
-`PublicationData`. The rest of the Node SDK follows in later releases.
+Media clips (list, create, delete), subtitles, thumbnail URLs and the filterset
+builder of the Node SDK. Use `Client.Do` with the paths of the
+[SAPI reference](https://support.bluebillywig.com/sapi-reference-guide/sapi-getting-started/)
+for those.
 
 ## Known limitations
 

@@ -5,6 +5,13 @@ while the major version is 0.
 
 ## Unreleased
 
+### Added
+
+- `Client.Playlists`, `Client.Channels` and `Client.Playouts`: an
+  `EntityService` with `List`, `Get`, `Create`, `Update` and `Delete`.
+  `Update` always sends the id in the body, because SAPI makes a new playlist
+  without it. `EntityID` reads the id of an entity.
+
 ### Changed
 
 - `TusIDPattern` (an exported, reassignable variable) is removed; `ValidTusID`
