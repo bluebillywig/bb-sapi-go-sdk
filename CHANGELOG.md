@@ -5,6 +5,8 @@ while the major version is 0.
 
 ## Unreleased
 
+## v0.2.0
+
 ### Added
 
 - `Client.Playlists`, `Client.Channels` and `Client.Playouts`: an
