@@ -65,9 +65,11 @@ A non-2xx answer is an `*sapi.HTTPError`.
 
 **Warning:** SAPI does not keep every field that an `Update` leaves out:
 
-- Playlists: a static playlist loses all its items unless both `listtype`
-  (`static`) and `items` are sent. `Create` needs both as well. The `items` of
-  a `Get` leave out projects, so add those yourself.
+- Playlists: send `listtype` with the playlist's current type (`static`,
+  `dynamic` or `collection`). Without it SAPI makes the playlist static.
+- Static playlists: without `items`, or without `listtype`, the playlist loses
+  all its items. `Create` needs both as well. The `items` of a `Get` leave out
+  projects, so add those yourself.
 - Playlists: without `cat`, the playlist loses its tags.
 - Playlists and channels: without `status`, a published one becomes a draft.
 

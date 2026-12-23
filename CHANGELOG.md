@@ -5,6 +5,14 @@ while the major version is 0.
 
 ## Unreleased
 
+## v0.2.1
+
+### Documentation
+
+- The playlist warning of `Playlists`, `Update` and the README said to send
+  `listtype` "static". That converts a dynamic playlist or a collection. It
+  now says to send the playlist's current type.
+
 ## v0.2.0
 
 ### Added
