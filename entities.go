@@ -64,10 +64,12 @@ type EntityService struct {
 // SAPI does not keep every field that an Update leaves out. Send these with
 // every Update:
 //
-//   - "listtype" ("static") and "items", together: when one of the two is
-//     missing, a static playlist loses all its items. Create needs both as
-//     well. An item is a map with "id" and "type" ("MediaClip" or "Project").
-//     The items of a Get leave out projects, so add those yourself.
+//   - "listtype", with the current type of the playlist ("static", "dynamic"
+//     or "collection"): without it SAPI makes the playlist static.
+//   - "items" for a static playlist: without it, or without "listtype", the
+//     playlist loses all its items. An item is a map with "id" and "type"
+//     ("MediaClip" or "Project"). The items of a Get leave out projects, so
+//     add those yourself.
 //   - "status": without it a published playlist becomes a draft.
 //   - "cat": without it the playlist loses its tags.
 func (c *Client) Playlists() *EntityService { return &EntityService{c, "/sapi/playlist"} }
