@@ -67,14 +67,17 @@ type EntityService struct {
 //   - "listtype", with the current type of the playlist ("static", "dynamic"
 //     or "collection"): without it SAPI makes the playlist static.
 //   - "items" for a static playlist or a collection: without it, or without
-//     "listtype", the playlist loses all its items. An item is a map with "id" and "type"
-//     ("MediaClip" or "Project"). The items of a Get leave out projects, so
-//     add those yourself.
+//     "listtype", the playlist loses all its items. An item is a map with "id"
+//     and "type". In a static playlist the type is "MediaClip" or "Project";
+//     the items of a Get leave out projects, so add those yourself. In a
+//     collection it is "MediaClipList": SAPI skips items of any other type,
+//     and playlists that are collections themselves.
 //   - "status": without it a published playlist becomes a draft.
 //   - "cat": without it the playlist loses its tags.
 //   - "usetype": without it the use type becomes "editorial".
-//   - "filterType" with its "filters" or "query" for a dynamic playlist:
-//     without them the stored query is replaced.
+//   - "filterType" for a dynamic playlist: "filters" together with "filters",
+//     or "solr" together with "query". Without them the stored query is
+//     replaced.
 func (c *Client) Playlists() *EntityService { return &EntityService{c, "/sapi/playlist"} }
 
 // Channels returns the service for channels (/sapi/channel).

@@ -56,6 +56,7 @@ id, _ := sapi.EntityID(playlist)
 playlist, err = c.Playlists().Get(ctx, id)
 playlist, err = c.Playlists().Update(ctx, id, map[string]any{
 	"title": "New title", "status": "published", "listtype": "static", // see the warning below
+	"usetype": "editorial", "cat": []any{"news"}, // all tags of the playlist
 	"items": []any{map[string]any{"id": "123", "type": "MediaClip"}},
 })
 err = c.Playlists().Delete(ctx, id)
@@ -68,10 +69,13 @@ A non-2xx answer is an `*sapi.HTTPError`.
 - Playlists: send `listtype` with the playlist's current type (`static`,
   `dynamic` or `collection`). Without it SAPI makes the playlist static.
 - Static playlists and collections: without `items`, or without `listtype`, the
-  playlist loses all its items. `Create` needs both as well. The `items` of a
-  `Get` leave out projects, so add those yourself.
-- Dynamic playlists: send `filterType` with its `filters` or `query`. Without
-  them the stored query is replaced.
+  playlist loses all its items. `Create` needs both as well.
+- Items of a static playlist have the `type` `MediaClip` or `Project`. The
+  `items` of a `Get` leave out projects, so add those yourself.
+- Items of a collection have the `type` `MediaClipList`. SAPI skips items of any
+  other type, and playlists that are collections themselves.
+- Dynamic playlists: send `filterType` `filters` with `filters`, or `solr` with
+  `query`. Without them the stored query is replaced.
 - Playlists: without `cat`, the playlist loses its tags. Without `usetype`, its
   use type becomes `editorial`.
 - Channels: send the full channel from `Get` with your changes. An `Update`
