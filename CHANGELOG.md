@@ -5,6 +5,13 @@ while the major version is 0.
 
 ## Unreleased
 
+### Documentation
+
+- The update warnings now name every field that SAPI does not keep: a channel
+  needs the full object, a playout `name`, `label`, `status` and `playerid`, a
+  dynamic playlist `filterType` with `filters` or `query`, a collection `items`,
+  and each playlist `usetype`.
+
 ## v0.2.1
 
 ### Documentation

@@ -67,10 +67,19 @@ A non-2xx answer is an `*sapi.HTTPError`.
 
 - Playlists: send `listtype` with the playlist's current type (`static`,
   `dynamic` or `collection`). Without it SAPI makes the playlist static.
-- Static playlists: without `items`, or without `listtype`, the playlist loses
-  all its items. `Create` needs both as well. The `items` of a `Get` leave out
-  projects, so add those yourself.
-- Playlists: without `cat`, the playlist loses its tags.
+- Static playlists and collections: without `items`, or without `listtype`, the
+  playlist loses all its items. `Create` needs both as well. The `items` of a
+  `Get` leave out projects, so add those yourself.
+- Dynamic playlists: send `filterType` with its `filters` or `query`. Without
+  them the stored query is replaced.
+- Playlists: without `cat`, the playlist loses its tags. Without `usetype`, its
+  use type becomes `editorial`.
+- Channels: send the full channel from `Get` with your changes. An `Update`
+  replaces all settings, so one with only `name` and `status` erases the page
+  content.
+- Playouts: send `name`, `label`, `status` and `playerid`. A name, label or
+  status that is left out becomes empty, and the player is reset to the default
+  player.
 - Playlists and channels: without `status`, a published one becomes a draft.
 
 `Update` always puts the id in the body, because SAPI makes a new playlist when
