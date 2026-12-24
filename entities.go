@@ -159,9 +159,10 @@ func (s *EntityService) Create(ctx context.Context, props map[string]any) (map[s
 	return s.c.sendObject(ctx, http.MethodPut, s.path, nil, props)
 }
 
-// Update saves props on an existing entity and returns it as saved. Most
-// fields that are not in props stay as they are, but not all: see Playlists
-// and Channels for the ones to send every time.
+// Update saves props on an existing entity and returns it as saved. SAPI does
+// not keep every field that is not in props. A channel needs the full object
+// from Get with your changes. For playlists and playouts, see Playlists and
+// Playouts for the fields to send every time.
 //
 // The id is always sent in the body too (an "id" in props is replaced),
 // because SAPI makes a new playlist when the body has none. props itself is
