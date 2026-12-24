@@ -66,23 +66,34 @@ type EntityService struct {
 //
 //   - "listtype", with the current type of the playlist ("static", "dynamic"
 //     or "collection"): without it SAPI makes the playlist static.
-//   - "items" for a static playlist: without it, or without "listtype", the
-//     playlist loses all its items. An item is a map with "id" and "type"
-//     ("MediaClip" or "Project"). The items of a Get leave out projects, so
-//     add those yourself.
+//   - "items" for a static playlist or a collection: without it, or without
+//     "listtype", the playlist loses all its items. An item is a map with "id"
+//     and "type". In a static playlist the type is "MediaClip" or "Project";
+//     the items of a Get leave out projects, so add those yourself. In a
+//     collection it is "MediaClipList": SAPI skips items of any other type,
+//     and playlists that are collections themselves.
 //   - "status": without it a published playlist becomes a draft.
 //   - "cat": without it the playlist loses its tags.
+//   - "usetype": without it the use type becomes "editorial".
+//   - "filterType" for a dynamic playlist: "filters" together with "filters",
+//     or "solr" together with "query". Without them the stored query is
+//     replaced.
 func (c *Client) Playlists() *EntityService { return &EntityService{c, "/sapi/playlist"} }
 
 // Channels returns the service for channels (/sapi/channel).
 //
-// An Update without "status" turns a published channel back into a draft:
-// send it with every Update.
+// An Update replaces all settings of the channel, not only the ones it sends:
+// send the full channel from Get with your changes, or its page content is
+// erased. Without "status" a published channel becomes a draft.
 func (c *Client) Channels() *EntityService { return &EntityService{c, "/sapi/channel"} }
 
 // Playouts returns the service for playouts (/sapi/playout). The status of a
 // playout is "active" or "inactive", and its "label" is unique in the
 // publication.
+//
+// Send "name", "label", "status" and "playerid" with every Update. A name,
+// label or status that is left out becomes empty, and the player is reset to
+// the default player.
 func (c *Client) Playouts() *EntityService { return &EntityService{c, "/sapi/playout"} }
 
 // List returns one page of entities.
@@ -148,9 +159,10 @@ func (s *EntityService) Create(ctx context.Context, props map[string]any) (map[s
 	return s.c.sendObject(ctx, http.MethodPut, s.path, nil, props)
 }
 
-// Update saves props on an existing entity and returns it as saved. Most
-// fields that are not in props stay as they are, but not all: see Playlists
-// and Channels for the ones to send every time.
+// Update saves props on an existing entity and returns it as saved. SAPI does
+// not keep every field that is not in props. A channel needs the full object
+// from Get with your changes. For playlists and playouts, see Playlists and
+// Playouts for the fields to send every time.
 //
 // The id is always sent in the body too (an "id" in props is replaced),
 // because SAPI makes a new playlist when the body has none. props itself is
